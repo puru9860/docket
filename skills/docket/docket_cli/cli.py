@@ -9,10 +9,33 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
+from .catalog import (
+    detect_environment,
+    load_catalog,
+    remove_entry,
+    render_catalog_summary,
+    resolve_config_dir,
+    set_harness,
+    set_model,
+)
 from .collab import CollabEngine
 from .common import SCHEMA_VERSION, VERSION
 from .engine import DocketEngine
 from .errors import DocketError, ValidationError
+from .feedback import (
+    adopt_profile,
+    append_feedback,
+    load_role_profile,
+    model_scorecards,
+    resolve_state_dir,
+    review_profile_candidates,
+)
+from .prompts import (
+    get_help_text,
+    render_builder_prompt,
+    render_critique_prompt,
+    render_reviewer_prompt,
+)
 from .storage import DocketStore
 
 
@@ -369,6 +392,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss = sp_sub.add_parser("show", parents=[common])
     p_ss.add_argument("--batch", required=True)
 
+    # prompt
+    p_prm = sub.add_parser("prompt", parents=[common], help="Render role-clean compact prompt")
+    p_prm.add_argument("--run-id", required=True)
+    p_prm.add_argument("--milestone", required=True)
+    p_prm.add_argument("--role", default="builder", choices=["builder", "reviewer", "critique"])
+    p_prm.add_argument("--delta", action="store_true")
+    p_prm.add_argument("--model")
+
+    # catalog
+    p_cat = sub.add_parser("catalog", parents=[common], help="Manage harness & model catalog")
+    cat_sub = p_cat.add_subparsers(dest="subcmd", required=True)
+    p_cshow = cat_sub.add_parser("show", parents=[common])
+    p_cshow.add_argument("--summary", action="store_true")
+
+    p_ch = cat_sub.add_parser("set-harness", parents=[common])
+    p_ch.add_argument("--name", required=True)
+    p_ch.add_argument("--command")
+    p_ch.add_argument("--launch-args-json")
+    p_ch.add_argument("--alias-quirks-json")
+    p_ch.add_argument("--effort-flag")
+    p_ch.add_argument("--stop-hook-behavior")
+    p_ch.add_argument("--notes")
+
+    p_cm = cat_sub.add_parser("set-model", parents=[common])
+    p_cm.add_argument("--model", required=True)
+    p_cm.add_argument("--harness", required=True)
+    p_cm.add_argument("--tier", default="standard")
+    p_cm.add_argument("--capability", action="append", default=[], dest="capabilities")
+    p_cm.add_argument("--when-to-use", default="")
+    p_cm.add_argument("--avoid-when", default="")
+    p_cm.add_argument("--notes", default="")
+
+    p_cr = cat_sub.add_parser("remove", parents=[common])
+    p_cr.add_argument("--kind", required=True, choices=["harness", "model"])
+    p_cr.add_argument("--name", required=True)
+
+    p_cdet = cat_sub.add_parser("detect", parents=[common])
+    p_cdet.add_argument("--rc-file", action="append", default=[])
+
+    # feedback
+    p_fb = sub.add_parser("feedback", parents=[common], help="Log and inspect V2 feedback")
+    fb_sub = p_fb.add_subparsers(dest="subcmd", required=True)
+    p_fbl = fb_sub.add_parser("log", parents=[common])
+    p_fbl.add_argument("--model", required=True)
+    p_fbl.add_argument("--role", default="builder", choices=["builder", "reviewer"])
+    p_fbl.add_argument("--classification", default="model-gap", choices=["model-gap", "plan-gap", "clean_pass"])
+    p_fbl.add_argument("--tag", default="general")
+    p_fbl.add_argument("--summary", default="")
+    p_fbl.add_argument("--run-id", default="")
+
+    fb_sub.add_parser("digest", parents=[common])
+
+    # models
+    p_mod = sub.add_parser("models", parents=[common], help="Scorecards and role-scoped profiles")
+    p_mod.add_argument("--review", action="store_true")
+    p_mod.add_argument("--adopt", action="store_true")
+    p_mod.add_argument("--model")
+    p_mod.add_argument("--role", default="builder", choices=["builder", "reviewer"])
+    p_mod.add_argument("--bullets-json")
+
+    # help
+    p_hlp = sub.add_parser("help", parents=[common], help="Show role or workflow playbook")
+    p_hlp.add_argument("topic")
+
     return parser
 
 
@@ -403,7 +490,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
     if args.cmd == "db-info":
         return store.db_info()
 
-    engine = DocketEngine(store)
+    engine = DocketEngine(store, feedback_state_dir=resolve_state_dir())
     collab = CollabEngine(store)
 
     if args.cmd == "status":
@@ -724,6 +811,90 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             )
         if args.subcmd == "show":
             return collab.get_spawn_batch(args.batch)
+
+    if args.cmd == "prompt":
+        if args.role == "builder":
+            txt = render_builder_prompt(
+                engine, args.run_id, args.milestone, delta=args.delta, model_id=args.model
+            )
+        elif args.role == "reviewer":
+            txt = render_reviewer_prompt(engine, args.run_id, args.milestone, model_id=args.model)
+        else:
+            txt = render_critique_prompt(engine, args.run_id, args.milestone)
+        return {"role": args.role, "delta": bool(args.delta), "bytes": len(txt.encode("utf-8")), "prompt": txt}
+
+    if args.cmd == "catalog":
+        cfg_dir = resolve_config_dir()
+        if args.subcmd == "show":
+            if args.summary:
+                return {"summary": render_catalog_summary(cfg_dir)}
+            return load_catalog(cfg_dir)
+        if args.subcmd == "set-harness":
+            return set_harness(
+                args.name,
+                command=args.command,
+                launch_args=_load_json_input(args.launch_args_json, default=None),
+                alias_quirks=_load_json_input(args.alias_quirks_json, default=None),
+                effort_flag=args.effort_flag,
+                stop_hook_behavior=args.stop_hook_behavior,
+                notes=args.notes,
+                config_dir=cfg_dir,
+            )
+        if args.subcmd == "set-model":
+            return set_model(
+                args.model,
+                harness=args.harness,
+                tier=args.tier,
+                capabilities=args.capabilities,
+                when_to_use=args.when_to_use,
+                avoid_when=args.avoid_when,
+                notes=args.notes,
+                config_dir=cfg_dir,
+            )
+        if args.subcmd == "remove":
+            return remove_entry(args.kind, args.name, config_dir=cfg_dir)
+        if args.subcmd == "detect":
+            rcs = [Path(p) for p in args.rc_file] if args.rc_file else None
+            return detect_environment(rc_files=rcs, config_dir=cfg_dir)
+
+    if args.cmd == "feedback":
+        st_dir = resolve_state_dir()
+        if args.subcmd == "log":
+            return append_feedback(
+                {
+                    "origin": "manual",
+                    "run": args.run_id,
+                    "model": args.model,
+                    "role": args.role,
+                    "classification": args.classification,
+                    "tag": args.tag,
+                    "summary": args.summary,
+                },
+                state_dir=st_dir,
+            )
+        if args.subcmd == "digest":
+            return {"scorecards": model_scorecards(state_dir=st_dir)}
+
+    if args.cmd == "models":
+        st_dir = resolve_state_dir()
+        cfg_dir = resolve_config_dir()
+        if args.adopt:
+            if not args.model:
+                raise ValidationError("MODEL_REQUIRED", "models --adopt requires --model.")
+            bullets = _load_json_input(args.bullets_json, default=[])
+            return adopt_profile(args.model, args.role, bullets, config_dir=cfg_dir)
+        if args.review:
+            if not args.model:
+                raise ValidationError("MODEL_REQUIRED", "models --review requires --model.")
+            out = review_profile_candidates(args.model, args.role, state_dir=st_dir)
+            out["active_profile"] = load_role_profile(
+                args.model, args.role, config_dir=cfg_dir, state_dir=st_dir
+            )
+            return out
+        return {"scorecards": model_scorecards(state_dir=st_dir)}
+
+    if args.cmd == "help":
+        return {"topic": args.topic, "text": get_help_text(args.topic)}
 
     parser.error(f"Unknown command: {args.cmd}")
     raise AssertionError("unreachable")

@@ -86,8 +86,16 @@ def evaluate_critique_triggers(
 class DocketEngine:
     """Typed command & snapshot API over DocketStore."""
 
-    def __init__(self, store: DocketStore) -> None:
+    def __init__(
+        self,
+        store: DocketStore,
+        *,
+        feedback_state_dir: Path | str | None = None,
+    ) -> None:
         self.store = store
+        self.feedback_state_dir = (
+            Path(feedback_state_dir).resolve() if feedback_state_dir is not None else None
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers (executed inside write_tx / read_tx)
@@ -1905,7 +1913,24 @@ class DocketEngine:
                 "event_id": event_id,
             }
 
-        return self.store.run_idempotent(request_id, "round.decide", caller, payload, op)
+        result = self.store.run_idempotent(request_id, "round.decide", caller, payload, op)
+        if self.feedback_state_dir is not None:
+            from .feedback import record_decision_feedback
+
+            with self.store.read_tx() as conn:
+                ms_info = self._get_milestone(conn, run_id, milestone_ref)
+                b_model = ms_info["builder_model"]
+                r_model = ms_info["reviewer_model"]
+                m_code = str(ms_info["code"])
+            record_decision_feedback(
+                run_id,
+                m_code,
+                b_model,
+                r_model,
+                result,
+                state_dir=self.feedback_state_dir,
+            )
+        return result
 
     def dispute_finding(
         self,
