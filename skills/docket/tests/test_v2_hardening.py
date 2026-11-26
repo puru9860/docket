@@ -3646,6 +3646,179 @@ class V2HardeningTests(unittest.TestCase):
         Conductor(st_g, HerdrClient(proj_g, runner=post_claim_gate_runner), state_dir=self.root / "st_g", nudge_backoff_s=0.0, max_nudge_attempts=4).step(after_event_id=ev_g, auto_launch=True)
         self.assertEqual(prompts_g, 0)
 
+    def test_conductor_early_exit_blocked_retry_and_2role_no_builder_split(self) -> None:
+        from docket_cli.conductor import Conductor
+        from docket_cli.herdr import HerdrClient
+
+        # 1. Bound pane blocked on startup reports AGENT_BLOCKED across steps, and delivers immediately when unblocked
+        proj = self.root / "proj_blk_retry"
+        proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+        (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj, check=True)
+
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        run = eng.create_run(
+            "planner",
+            title="SmokeBlk",
+            goal="Goal",
+            role_mode="2-role",
+            repo_root=str(proj),
+            planner_harness="claude",
+            planner_model="claude-opus-5-5",
+            reviewer_harness="codex",
+            reviewer_model="gpt-6.2-sol",
+        )
+        eng.add_milestone("planner", run["run_id"], code="M01", title="M1")
+        eng.draft_contract(
+            "planner",
+            run["run_id"],
+            "M01",
+            summary="S",
+            criteria=[_crit()],
+            boundary_rows=_base_boundaries(),
+        )
+        eng.freeze_contract("planner", run["run_id"], "M01", user_instruction="Go")
+        (proj / "app.py").write_text("x = 2\n", encoding="utf-8")
+        sub = eng.submit_round(
+            "builder",
+            run["run_id"],
+            "M01",
+            summary="Changed x=2",
+            capture_git=True,
+            run_verify=False,
+        )
+
+        # Builder in 2-role with no bound planner pane NEVER launches a duplicate builder pane!
+        reviewer_state = {"started": False, "trusted": False, "status": "blocked"}
+        prompts_seen: list[tuple[str, str]] = []
+        split_panes: list[str] = []
+
+        def blk_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "w1:p0"}}}), ""
+                )
+            if args[:2] == ["pane", "list"]:
+                panes = [{"pane_id": p} for p in split_panes]
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": panes}}), "")
+            if args[:2] == ["pane", "split"]:
+                pid = f"w1:p{len(split_panes) + 1}"
+                split_panes.append(pid)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": pid}}}), "")
+            if args[:2] == ["agent", "start"]:
+                if "--kind" in args and args[args.index("--kind") + 1] == "claude":
+                    raise AssertionError("2-role builder must not auto-launch a separate pane")
+                reviewer_state["started"] = True
+                return subprocess.CompletedProcess(
+                    argv, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "blocked during startup"}})
+                )
+            if args[:2] == ["agent", "get"]:
+                if not reviewer_state["started"]:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}})
+                    )
+                st_str = "idle" if reviewer_state["trusted"] else reviewer_state["status"]
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": st_str, "pane_id": "w1:p1"}}}), ""
+                )
+            if args[:2] == ["agent", "prompt"]:
+                prompts_seen.append((args[2], args[3]))
+                reviewer_state["status"] = "working"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond = Conductor(st, HerdrClient(proj, runner=blk_runner), state_dir=self.root / "st_blk_retry", nudge_backoff_s=60.0)
+        # run_loop(timeout=30, max_steps=0) exits immediately with stop_reason='blocked' on trust prompt!
+        loop_blk = cond.run_loop(after_event_id=0, max_steps=0, timeout=30.0, poll_interval=0.01)
+        self.assertEqual(loop_blk["stop_reason"], "blocked")
+        self.assertEqual(split_panes, ["w1:p1"])
+        self.assertEqual(len(prompts_seen), 0)
+
+        # Follow-up step while still blocked surfaces AGENT_BLOCKED
+        step2 = cond.step(after_event_id=loop_blk["cursor"])
+        self.assertTrue(any(b.get("code") == "AGENT_BLOCKED" and b.get("pane_id") == "w1:p1" for b in step2["blocked"]))
+        self.assertEqual(len(prompts_seen), 0)
+
+        # Trust confirmed -> immediate delivery on next step without waiting 60s nudge_backoff_s!
+        reviewer_state["trusted"] = True
+        step3 = cond.step(after_event_id=step2["cursor"])
+        self.assertEqual(len(prompts_seen), 1)
+        self.assertEqual(step3["blocked"], [])
+
+        rev = eng.decide_round(
+            "reviewer",
+            run["run_id"],
+            "M01",
+            verdict="approve",
+            probe_note="Verified",
+            summary="LGTM",
+            evidence_sha256=sub["evidence_sha256"],
+            expected_revision=sub["revision"],
+        )
+        self.assertEqual(rev["milestone_status"], "approved")
+        loop_done = cond.run_loop(after_event_id=step3["cursor"], max_steps=0, timeout=30.0, poll_interval=0.01)
+        self.assertEqual(loop_done["stop_reason"], "planner_turn")
+        ev_types = {e["event_type"] for e in loop_done["planner_events"]}
+        self.assertTrue("round.approved" in ev_types or "run.ready_to_finish" in ev_types)
+        eng.finish_run("planner", run["run_id"])
+        cond.step(after_event_id=loop_done["cursor"], auto_launch=False)
+        with st.read_tx() as conn:
+            rev_row = conn.execute("SELECT pane_id, status FROM sessions WHERE session_id = (SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'reviewer' LIMIT 1)", (run["run_id"],)).fetchone()
+            self.assertEqual(rev_row["status"], "closed")
+            self.assertIsNone(rev_row["pane_id"])
+
+        # 4. In 2-role mode, round.changes_requested returns planner_turn without splitting a builder pane!
+        proj2 = self.root / "proj_2role_chg"
+        proj2.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj2, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj2, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj2, check=True)
+        (proj2 / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj2, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj2, check=True)
+        st2 = DocketStore(proj2)
+        st2.init_db()
+        eng2 = DocketEngine(st2)
+        r2 = eng2.create_run("planner", title="Chg", goal="G", role_mode="2-role", repo_root=str(proj2), reviewer_harness="codex", reviewer_model="gpt-6.2-sol")
+        eng2.add_milestone("planner", r2["run_id"], code="M01", title="M1")
+        crit2 = _crit()
+        eng2.draft_contract("planner", r2["run_id"], "M01", summary="S", criteria=[crit2], boundary_rows=_base_boundaries())
+        eng2.freeze_contract("planner", r2["run_id"], "M01", user_instruction="Go")
+        (proj2 / "app.py").write_text("x = 2\n", encoding="utf-8")
+        sub2 = eng2.submit_round("builder", r2["run_id"], "M01", summary="Try 1", capture_git=True, run_verify=False)
+        eng2.decide_round(
+            "reviewer",
+            r2["run_id"],
+            "M01",
+            verdict="changes_requested",
+            probe_note="Need check",
+            summary="Fix it",
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": crit2["criterion_id"], "title": "Fix", "observation": "Fix"}],
+            evidence_sha256=sub2["evidence_sha256"],
+            expected_revision=sub2["revision"],
+        )
+        splits2: list[str] = []
+
+        def no_split_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["pane", "split"]:
+                splits2.append("split")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": [], "panes": []}}), "")
+
+        cond2 = Conductor(st2, HerdrClient(proj2, runner=no_split_runner), state_dir=self.root / "st_2role_chg")
+        loop_chg = cond2.run_loop(after_event_id=0, max_steps=0, timeout=30.0, poll_interval=0.01)
+        self.assertEqual(loop_chg["stop_reason"], "planner_turn")
+        self.assertEqual(splits2, [])
+        self.assertTrue(any(e["event_type"] == "round.changes_requested" for e in loop_chg["planner_events"]))
+
 
 if __name__ == "__main__":
     unittest.main()

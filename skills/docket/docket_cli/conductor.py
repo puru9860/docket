@@ -1289,7 +1289,7 @@ class Conductor:
                         ex_meth = str(existing_dlv["method"] or "")
                         ex_stat = str(existing_dlv["status"] or "")
                         ex_att = int(existing_dlv["attempt"] or 0)
-                        if ex_meth == "launch_pending" and ex_stat == "pending":
+                        if ex_meth == "launch_pending" and ex_stat == "pending" and not has_pane:
                             ex_last_ref = _parse_iso_ts(existing_dlv["last_nudge_at"]) or _parse_iso_ts(
                                 existing_dlv["updated_at"]
                             )
@@ -1314,6 +1314,29 @@ class Conductor:
                                     }
                                 )
                         continue
+                    if ev["workflow_kind"] == "run" and ses["role"] == "builder" and not has_pane:
+                        with self.store.read_tx() as conn:
+                            r_mode = conn.execute(
+                                "SELECT role_mode FROM runs WHERE run_id = ?",
+                                (str(ev["workflow_id"]),),
+                            ).fetchone()
+                            has_planner_ses = (
+                                conn.execute(
+                                    """
+                                    SELECT 1 FROM sessions
+                                    WHERE workflow_kind = 'run' AND workflow_id = ?
+                                      AND role = 'planner'
+                                      AND status IN ('pending', 'active', 'idle')
+                                    LIMIT 1
+                                    """,
+                                    (str(ev["workflow_id"]),),
+                                ).fetchone()
+                                is not None
+                            )
+                        if r_mode is not None and r_mode["role_mode"] == "2-role" and (
+                            str(ev["event_type"]) != "contract.frozen" or has_planner_ses
+                        ):
+                            continue
                     needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
                         str(ses["harness"] or "").strip()
                     )
@@ -1429,10 +1452,21 @@ class Conductor:
             if dlv_id in freshly_delivered_ids:
                 continue
             last_ref = _parse_iso_ts(row["last_nudge_at"]) or _parse_iso_ts(row["updated_at"])
+            pane_id_pre = str(row["pane_id"] or "").strip()
+            prev_method_pre = str(row["method"] or "")
+            is_bound_launch_pending = (
+                row["dlv_status"] == "pending"
+                and prev_method_pre == "launch_pending"
+                and bool(pane_id_pre)
+            )
             min_wait = (
-                inflight_wait
-                if (row["dlv_status"] == "pending" and str(row["method"] or "") in {"herdr_prompt", "herdr_fallback"})
-                else self.nudge_backoff_s
+                0.0
+                if is_bound_launch_pending
+                else (
+                    inflight_wait
+                    if (row["dlv_status"] == "pending" and prev_method_pre in {"herdr_prompt", "herdr_fallback"})
+                    else self.nudge_backoff_s
+                )
             )
             if min_wait > 0 and last_ref is not None and (now_ts - last_ref) < min_wait:
                 continue
@@ -1473,9 +1507,30 @@ class Conductor:
                         active_target = cand
                         break
                 if info and not _session_is_idle(info):
+                    if _agent_status_str(info) == "blocked":
+                        blocked_out.append(
+                            {
+                                "session_id": str(ses_full["session_id"]),
+                                "agent_name": agent_name,
+                                "pane_id": pane_id,
+                                "harness": ses_full["harness"],
+                                "model": ses_full["model"],
+                                "ready": False,
+                                "code": "AGENT_BLOCKED",
+                                "error": "agent is blocked waiting for interactive confirmation",
+                            }
+                        )
                     continue
 
             needs_relaunch = (not pane_id) or (not info)
+            if (
+                is_bound_launch_pending
+                and needs_relaunch
+                and self.nudge_backoff_s > 0
+                and last_ref is not None
+                and (now_ts - last_ref) < self.nudge_backoff_s
+            ):
+                continue
             if needs_relaunch and (not auto_launch or not str(ses_full["harness"] or "").strip()):
                 continue
             if needs_relaunch:
@@ -1703,6 +1758,122 @@ class Conductor:
             "fallback_nudges": nudges_out,
         }
 
+    def _find_planner_attention_events(
+        self, *, after_event_id: int, start_max_event_id: int
+    ) -> list[dict[str, Any]]:
+        """Return active events waiting on the foreground planner session."""
+        attn: list[dict[str, Any]] = []
+        page_after = int(after_event_id)
+        run_attn_events = {
+            "round.approved",
+            "run.ready_to_finish",
+            "milestone.escalated",
+            "round.holding_for_user",
+            "round.blocked",
+            "contract.critique_passed",
+            "contract.critique_issues",
+        }
+        builder_2role_events = {
+            "round.changes_requested",
+            "question.answered",
+            "milestone.handed_off",
+        }
+        while True:
+            page = self.store.read_events(after_event_id=page_after, limit=200)
+            if not page:
+                break
+            page_after = int(page[-1]["event_id"])
+            with self.store.read_tx() as conn:
+                for ev in page:
+                    ev_id_i = int(ev["event_id"])
+                    kind = str(ev["workflow_kind"])
+                    wid = str(ev["workflow_id"])
+                    ev_type = str(ev["event_type"])
+                    t_role = str(ev.get("target_role") or "")
+                    matched = False
+                    if kind == "run":
+                        r_row = conn.execute(
+                            "SELECT status, role_mode, authority_mode FROM runs WHERE run_id = ?",
+                            (wid,),
+                        ).fetchone()
+                        if r_row is None or r_row["status"] != "active":
+                            continue
+                        if t_role in {"planner", "human"} and ev_type in run_attn_events:
+                            if ev_type in {"contract.critique_passed", "contract.critique_issues"}:
+                                matched = ev_id_i > start_max_event_id
+                            else:
+                                syn_ses = {
+                                    "session_id": "",
+                                    "role": "planner",
+                                    "milestone_id": None,
+                                }
+                                matched = self._event_is_actionable(conn, ev, syn_ses)  # type: ignore[arg-type]
+                        elif (
+                            t_role == "builder"
+                            and r_row["role_mode"] == "2-role"
+                            and ev_type in builder_2role_events
+                            and ev.get("milestone_id")
+                        ):
+                            ms_id = str(ev["milestone_id"])
+                            b_ses = conn.execute(
+                                """
+                                SELECT * FROM sessions
+                                WHERE workflow_kind = 'run' AND workflow_id = ?
+                                  AND milestone_id = ? AND role = 'builder'
+                                  AND status IN ('pending', 'active', 'idle')
+                                ORDER BY generation DESC LIMIT 1
+                                """,
+                                (wid, ms_id),
+                            ).fetchone()
+                            if b_ses is not None and self._event_is_actionable(conn, ev, b_ses):
+                                b_pane = str(b_ses["pane_id"] or "").strip()
+                                if not b_pane:
+                                    matched = True
+                                else:
+                                    shares_planner = (
+                                        conn.execute(
+                                            """
+                                            SELECT 1 FROM sessions
+                                            WHERE pane_id = ? AND role = 'planner'
+                                              AND workflow_kind = 'run' AND workflow_id = ?
+                                              AND status IN ('pending', 'active', 'idle')
+                                            LIMIT 1
+                                            """,
+                                            (b_pane, wid),
+                                        ).fetchone()
+                                        is not None
+                                    )
+                                    if shares_planner:
+                                        matched = True
+                    elif kind == "discuss" and t_role == "planner" and ev_type == "discuss.round_cap":
+                        c_row = conn.execute(
+                            "SELECT status FROM conversations WHERE conversation_id = ?",
+                            (wid,),
+                        ).fetchone()
+                        matched = c_row is not None and c_row["status"] == "open"
+                    elif (
+                        kind == "spawn"
+                        and t_role == "planner"
+                        and ev_type in {"spawn.worker_done", "spawn.batch_done"}
+                        and ev_id_i > start_max_event_id
+                    ):
+                        matched = True
+                    if matched:
+                        attn.append(
+                            {
+                                "event_id": ev_id_i,
+                                "workflow_kind": kind,
+                                "workflow_id": wid,
+                                "milestone_id": ev.get("milestone_id"),
+                                "event_type": ev_type,
+                                "target_role": t_role,
+                                "payload": ev.get("payload") if isinstance(ev.get("payload"), dict) else {},
+                            }
+                        )
+            if len(page) < 200:
+                break
+        return attn
+
     def run_loop(
         self,
         *,
@@ -1711,23 +1882,26 @@ class Conductor:
         poll_interval: float = 0.2,
         timeout: float | None = None,
         auto_launch: bool = True,
+        stop_on_attention: bool | None = None,
     ) -> dict[str, Any]:
         cursor = int(after_event_id)
+        start_cursor = cursor
+        with self.store.read_tx() as conn:
+            start_max_event_id = int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0])
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         unbounded = int(max_steps) <= 0
+        stop_early = unbounded if stop_on_attention is None else bool(stop_on_attention)
         all_launched: list[dict[str, Any]] = []
         all_blocked: list[dict[str, Any]] = []
         seen_blocked: set[tuple[str, str, str, str]] = set()
         all_deliveries: list[dict[str, Any]] = []
         all_nudges: list[dict[str, Any]] = []
+        planner_events: list[dict[str, Any]] = []
+        stop_reason = "max_steps"
         steps = 0
 
-        while unbounded or steps < int(max_steps):
-            res = self.step(after_event_id=cursor, auto_launch=auto_launch)
-            steps += 1
-            cursor = int(res["cursor"])
-            all_launched.extend(res["launched"])
-            for blk in res["blocked"]:
+        def _record_blocked(items: list[dict[str, Any]]) -> None:
+            for blk in items:
                 sig = (
                     str(blk.get("code") or ""),
                     str(blk.get("pane_id") or ""),
@@ -1737,17 +1911,42 @@ class Conductor:
                 if sig not in seen_blocked:
                     seen_blocked.add(sig)
                     all_blocked.append(blk)
+
+        while unbounded or steps < int(max_steps):
+            res = self.step(after_event_id=cursor, auto_launch=auto_launch)
+            steps += 1
+            cursor = int(res["cursor"])
+            all_launched.extend(res["launched"])
+            _record_blocked(res["blocked"])
             all_deliveries.extend(res["deliveries"])
             all_nudges.extend(res["fallback_nudges"])
+            if stop_early:
+                attn = self._find_planner_attention_events(
+                    after_event_id=start_cursor,
+                    start_max_event_id=start_max_event_id,
+                )
+                if attn:
+                    _record_blocked(self._reap_retired_worker_panes())
+                    planner_events = attn
+                    stop_reason = "planner_turn"
+                    break
+                hard_blocked = [b for b in res["blocked"] if not b.get("deferred")]
+                if hard_blocked:
+                    stop_reason = "blocked"
+                    break
             if not unbounded and steps >= int(max_steps):
+                stop_reason = "max_steps"
                 break
             if deadline is not None and time.monotonic() >= deadline:
+                stop_reason = "timeout"
                 break
             time.sleep(max(0.01, float(poll_interval)))
 
         return {
             "steps": steps,
             "cursor": cursor,
+            "stop_reason": stop_reason,
+            "planner_events": planner_events,
             "launched": all_launched,
             "blocked": all_blocked,
             "deliveries": all_deliveries,

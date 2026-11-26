@@ -50,7 +50,7 @@ docket prompt --run-id <run_id> --milestone M01 --role builder
 docket diff --run-id <run_id> --milestone M01
 docket evidence --run-id <run_id> --milestone M01
 docket checkout --run-id <run_id> --milestone M01 --which candidate
-docket conduct --project . --timeout 300 --json
+docket conduct --project . --timeout 300 --json  # returns early on stop_reason: "planner_turn" or "blocked"
 docket catalog show --summary --json
 docket usage --run-id <run_id> --record --json
 docket help planner
