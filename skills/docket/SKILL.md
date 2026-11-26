@@ -1,6 +1,6 @@
 ---
 name: docket
-description: Coordinate planned coding work or visible peer discussions across Claude Code, Codex, OpenCode, and Antigravity. Use for multi-agent implementation pipelines, brainstorming, feedback or another agent's view on the current topic, or when the user invokes /docket.
+description: Coordinate planned coding work, visible peer discussions, or tasks handed to independent agents across Claude Code, Codex, OpenCode, and Antigravity. Use for multi-agent implementation pipelines, brainstorming, feedback or another agent's view on the current topic, spawning agents to review, annotate, or produce output without the current context, or when the user invokes /docket.
 metadata:
   argument-hint: <run-id>, coding task, or discussion topic
 ---
@@ -12,6 +12,7 @@ For a discussion, read `docket help discussion`; remain the invoker and start on
 Use `docket discuss` for attributed replies, conclusions, and user interruptions; do not create a coding run for discussion.
 Use `docket discuss --list` to find an existing discussion.
 For several peers at once, use the group flow in `docket help discussion`.
+To hand a task to other agents for an independent answer (review, annotation, feedback on data or a proposal), read `docket help spawn` and use `docket spawn`; it needs no coding run.
 
 ## Quick coding flow
 

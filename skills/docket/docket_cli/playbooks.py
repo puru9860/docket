@@ -10,7 +10,7 @@ from .common import ACTING_ROLES, SKILL_DIR, die
 from .frontmatter import unwrap_markdown
 
 
-SHARED_HELP_TOPICS = ("signalling", "discussion", "task-methods")
+SHARED_HELP_TOPICS = ("signalling", "discussion", "spawn", "task-methods")
 HELP_TOPICS = (*ACTING_ROLES, *SHARED_HELP_TOPICS)
 
 

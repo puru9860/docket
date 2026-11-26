@@ -119,6 +119,9 @@ def run_test(test_id: str) -> dict:
     environ = dict(os.environ)
     cwd = os.getcwd()
     result = unittest.TextTestResult(Stream(), True, 2)
+    # User-level state such as the wake hook's session roots never reaches the real home.
+    state = tempfile.mkdtemp(prefix="state-")
+    os.environ["XDG_STATE_HOME"] = state
     try:
         unittest.defaultTestLoader.loadTestsFromName(test_id)(result)
     except Exception:
@@ -130,6 +133,7 @@ def run_test(test_id: str) -> dict:
         os.chdir(cwd)
         os.environ.clear()
         os.environ.update(environ)
+        shutil.rmtree(state, ignore_errors=True)
     progress = result.stream.getvalue()
     result.stream = Stream()
     result.printErrors()

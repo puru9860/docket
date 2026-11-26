@@ -16,10 +16,13 @@ from .frontmatter import parse, render, sections
 from .paths import root
 from .publication import fault, publish, publish_json
 from .locks import run_lock
-from .sessions import calling_harness, harness_process_ref, harness_session
+from .sessions import calling_harness, harness_process_ref, harness_session, note_hook_root
 from .discussion_groups import (
     GROUP_PEERS, GROUP_PROTOCOL, GROUP_TURNS, group_actionable, group_peer, group_prompt_text,
     group_record_valid, group_replay, group_roster, group_settle, group_transition,
+)
+from .spawn_rules import (
+    SPAWN_PROTOCOL, spawn_invoker_due, spawn_launchable, spawn_record_valid, spawn_replay, spawn_roster,
 )
 
 
@@ -40,13 +43,15 @@ def discussion_protocol(d: Path) -> str:
 
 
 def discussion_agents(d: Path) -> tuple[str, ...]:
-    if discussion_protocol(d) != GROUP_PROTOCOL:
+    if discussion_protocol(d) not in (GROUP_PROTOCOL, SPAWN_PROTOCOL):
         return DISCUSSION_AGENTS
     return tuple(discussion_document(d / "discussion.mdx")[0]["roster"].split(","))
 
 
 def discussion_load(d: Path) -> dict:
-    return group_view(d) if discussion_protocol(d) == GROUP_PROTOCOL else discussion_view(d)
+    protocol = discussion_protocol(d)
+    return (group_view(d) if protocol == GROUP_PROTOCOL else
+            spawn_view(d) if protocol == SPAWN_PROTOCOL else discussion_view(d))
 
 
 def discussion_directory(cid: str) -> Path:
@@ -132,6 +137,45 @@ def group_view(d: Path) -> dict:
             "replaced": state["replaced"], "withdrawn": state["withdrawn"],
             "actionable": group_actionable(status, state),
             "interrupted": state["interrupted"], "identities": identities,
+            "messages": messages, "digest": parent, "metadata": meta}
+
+
+def spawn_view(d: Path) -> dict:
+    """Read a complete chained spawn transcript and each agent's brief, changing nothing."""
+    meta, body, parent = discussion_document(d / "discussion.mdx")
+    roster = spawn_roster(meta)
+    if (meta.get("protocol") != SPAWN_PROTOCOL or meta.get("discussion") != d.name or not roster
+            or meta.get("wake") not in ("each", "all") or not meta.get("max_parallel", "").isdigit()):
+        die(f"invalid spawn document: {d / 'discussion.mdx'}")
+    briefs = {}
+    for name in roster[1:]:
+        path = d / "briefs" / f"{name}.md"
+        try:
+            data = path.read_bytes()
+            briefs[name] = data.decode()
+        except (OSError, UnicodeError):
+            data = b""
+        if "sha256:" + hashlib.sha256(data).hexdigest() != meta.get(f"{name}_brief"):
+            die(f"DAMAGED spawn brief: {path}")
+    messages, status = [], "open"
+    for seq, path in enumerate(sorted((d / "messages").glob("*.mdx")), 1):
+        record, text, digest = discussion_document(path)
+        if (path.name != f"{seq:06d}.mdx" or record.get("sequence") != str(seq)
+                or record.get("parent_digest") != parent or record.get("reply_to") != str(seq - 1)
+                or record.get("sender_kind") != "agent" or record.get("status") not in ("open", "closed")
+                or status == "closed" or not spawn_record_valid(record, roster)):
+            die(f"DAMAGED spawn history: {path}; missing, changed, or invalid message")
+        status = record["status"]
+        messages.append({**record, "sequence": seq, "body": text, "digest": digest, "path": str(path)})
+        parent = digest
+    states = spawn_replay(roster, messages)
+    joined = {name: bool(discussion_registration(d, name)) for name in roster[1:]}
+    launchable = (spawn_launchable(roster, states, joined, int(meta["max_parallel"]))
+                  if status == "open" else [])
+    return {"id": d.name, "protocol": SPAWN_PROTOCOL, "topic": sections(body).get("Topic", ""),
+            "briefing": body, "status": status, "agents": roster[1:], "states": states,
+            "joined": joined, "launchable": launchable, "wake": meta["wake"],
+            "max_parallel": int(meta["max_parallel"]), "briefs": briefs,
             "messages": messages, "digest": parent, "metadata": meta}
 
 
@@ -242,11 +286,14 @@ def discussion_join_guidance(d: Path, who: str, session: str, native: dict) -> N
     if not native:
         print("No native wake binding: this join could not prove a harness process and "
               "session. An explicit --session alone does not select the Stop hook.")
-        print(f"Wait with `docket discuss {d.name} --watch --as {who} --session {session}`. "
+        command = "spawn" if discussion_protocol(d) == SPAWN_PROTOCOL else "discuss"
+        print(f"Wait with `docket {command} {d.name} --watch --as {who} --session {session}`. "
               "Use one Claude Code Bash run_in_background call without a short --timeout, "
               "or a foreground watch in other harnesses. Never use Codex background terminals, "
               "shell '&', or nohup, and never background a watcher inside a Stop hook.")
     else:
+        note_hook_root({"harness": native.get("native_harness", ""),
+                        "session_id": native.get("native_session", "")})
         print("Native wake binding recorded; delivery requires an installed, trusted Stop hook.")
 
 
@@ -523,7 +570,27 @@ def discussion_receipt(d: Path, who: str, reg: dict) -> int:
         die(f"invalid discussion receipt {path}: {exc}")
 
 
+def spawn_unread(d: Path, who: str, reg: dict, view: dict) -> list[dict]:
+    """The parent reads every answer; an agent reads only its brief and what is addressed to it."""
+    cursor = discussion_receipt(d, who, reg)
+    if who == "invoker":
+        return [m for m in view["messages"] if m["sequence"] > cursor and m["sender"] != "invoker"]
+    # An answer proves this generation consumed everything addressed to it before.
+    cursor = max([cursor, *[m["sequence"] for m in view["messages"]
+                          if m["sender"] == who and m["generation"] == reg["generation"]
+                          and m["session"] == reg["session"]]])
+    unread = [m for m in view["messages"] if m["sequence"] > cursor and m["to"] in (who, "all")]
+    if cursor < 0:
+        unread.insert(0, {"sequence": 0, "sender": "invoker", "sender_kind": "agent", "kind": "task",
+                          "to": who, "body": view["briefs"][who],
+                          "harness": view["metadata"]["invoker_harness"], "model_requested": "unknown",
+                          "digest": view["metadata"][f"{who}_brief"]})
+    return unread
+
+
 def discussion_unread(d: Path, who: str, reg: dict, view: dict) -> list[dict]:
+    if view.get("protocol") == SPAWN_PROTOCOL:
+        return spawn_unread(d, who, reg, view)
     if "roster" in view:
         return group_unread(d, who, reg, view)
     cursor = discussion_receipt(d, who, reg)
@@ -617,7 +684,13 @@ def discussion_announce(bindings: list[tuple[Path, str, str]]) -> tuple[list[str
             reg = discussion_check_participant(d, who, session)
             view = discussion_load(d)
             unread = discussion_unread(d, who, reg, view)
-            if "roster" in view:
+            if view.get("protocol") == SPAWN_PROTOCOL:
+                active = active or view["status"] == "open" or bool(unread)
+                # An agent's brief arrives in its launch prompt; only follow-ups wake it.
+                unread = [m for m in unread if m["sequence"]]
+                if who == "invoker" and not spawn_invoker_due(view, unread):
+                    continue
+            elif "roster" in view:
                 # Observing another member's message is not a turn; only the floor wakes.
                 # A replacement is bookkeeping unless it withdrew a live proposal,
                 # which changes what the floor holder or invoker must do next.
@@ -646,6 +719,9 @@ def discussion_announce(bindings: list[tuple[Path, str, str]]) -> tuple[list[str
                     continue
             publish_json(path, {"event": event, "lease_until": time.time() + DELIVERY_LEASE_SECONDS})
             sender = unread[-1]
+            if view.get("protocol") == SPAWN_PROTOCOL:
+                notices.append(spawn_notice(view, who, session, unread))
+                continue
             reason = (f"message {sender['sequence']} for {who}" if "roster" not in view else
                       f"floor for {who} at message {sender['sequence']}" if who == view["floor"]
                       and (view["status"] == "open" or view["pending"]) else
@@ -654,6 +730,18 @@ def discussion_announce(bindings: list[tuple[Path, str, str]]) -> tuple[list[str
                            f"{reason}; status {view['status']}.\n"
                            f"  docket discuss {d.name} --pickup --as {who} --session {session}")
     return notices, active
+
+
+def spawn_notice(view: dict, who: str, session: str, unread: list[dict]) -> str:
+    pickup = f"  docket spawn {view['id']} --pickup --as {who} --session {session}"
+    if who != "invoker":
+        return f"[agent:invoker] spawn {view['id']}: follow-up {unread[-1]['sequence']} for {who}.\n{pickup}"
+    answers = ", ".join(f"{m['sender']} {m['kind']}" for m in unread)
+    settled = sum(1 for s in view["states"].values() if s["state"] != "pending")
+    launch = (f"; launch next: {', '.join(view['launchable'])} "
+              f"(`docket spawn {view['id']} --prompt --as NAME`)" if view["launchable"] else "")
+    return (f"[agent:{unread[-1]['sender']}] spawn {view['id']}: {answers}; "
+            f"{settled}/{len(view['agents'])} agents answered{launch}.\n{pickup}")
 
 
 def discussion_watch(a: argparse.Namespace) -> None:
@@ -681,12 +769,16 @@ def cmd_discuss(a: argparse.Namespace) -> None:
         return
     if a.list:
         for path in sorted((root() / STATE_DIR / "conversations").glob("*/discussion.mdx")):
+            if discussion_protocol(path.parent) == SPAWN_PROTOCOL:
+                continue
             view = discussion_load(path.parent)
             print(f"{view['id']}  {view['status']}  {view['topic']}")
         return
     if not a.discussion:
         die("give a discussion ID, or use --list")
     d = discussion_directory(a.discussion)
+    if discussion_protocol(d) == SPAWN_PROTOCOL:
+        die(f"{a.discussion} is a spawn; use `docket spawn {a.discussion}`")
     group = discussion_protocol(d) == GROUP_PROTOCOL
     if a.peer and not a.start:
         die("--peer names a group roster at --start only")

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from .common import (
-    DELIVERY_LEASE_SECONDS, KNOWN_EVENT_ROLES, WORKFLOW_LEGACY_DECODE, die, now_s, stamp,
+    DELIVERY_LEASE_SECONDS, KNOWN_EVENT_ROLES, STATE_DIR, WORKFLOW_LEGACY_DECODE, die, now_s, stamp,
 )
 from .paths import root
 from .publication import fault, publish, publish_json
@@ -24,7 +24,7 @@ from .liveness import (
     session_path, sessions_dir,
 )
 from .events import derive_events
-from .sessions import harness_process_ref, harness_session
+from .sessions import harness_process_ref, harness_session, hook_roots_dir, note_hook_root
 from .state import armed
 
 
@@ -443,6 +443,7 @@ def cmd_session(a: argparse.Namespace) -> None:
     if previous:
         record["previous_name"] = previous.get("name", "")
     record.update(proven_native_identity(a, a.role))
+    note_hook_root(record.get("native_harness"))
     publish(sessions_dir() / f"{sid}.json",
             json.dumps(record, indent=2, sort_keys=True) + "\n")
     print(f"registered session {sid} for {a.run} {a.role} (generation {generation})")
@@ -505,12 +506,14 @@ def native_session_registration(run: str, role: str, *, create: bool = False,
     A terminal hook has no provable harness identity; its single-run fallback
     uses a console registration and refuses ambiguous selection in the watcher.
     """
+    ref = harness_session([])
+    if create:
+        note_hook_root(ref)
     explicit = session or os.environ.get("DOCKET_SESSION", "").strip()
     if explicit:
         if create:
             ensure_session_registration(run, explicit, role, explicit, native)
         return check_registration(Path(), explicit, run, role)
-    ref = harness_session([])
     identity = f"{ref['harness']}:{ref['session_id']}" if ref else "console"
     sid = "native-" + hashlib.sha256(f"{identity}:{run}:{role}".encode()).hexdigest()[:32]
     reg = read_registration(sid)
@@ -623,16 +626,37 @@ def hook_input_ref() -> dict[str, str]:
     return {"session_id": sid, **({"harness": harness} if harness else {})}
 
 
-def cmd_hook_role(_a: argparse.Namespace) -> None:
-    """Print the one role the wake hook should serve for this session, or nothing.
+def cmd_hook_resolve(_a: argparse.Namespace) -> None:
+    """Print `ROOT<TAB>ROLE` the wake hook serves for this session, or nothing.
 
-    A session the user started by hand, typically the planner, has no DOCKET_ROLE,
-    but `docket arm` inside it registered its native identity. Without this the
-    hook stayed inert and the session polled `docket watch` one model turn at a time.
+    ROLE is empty when the hook should watch joined discussions instead. The
+    root this session last armed or joined in wins over the launch directory.
     """
-    roles = native_bound_roles(harness_session([]) or hook_input_ref())
-    if len(roles) == 1:
-        print(roles[0])
+    ref = harness_session([]) or hook_input_ref()
+    candidates = []
+    try:
+        entry = json.loads((hook_roots_dir() / f"{ref.get('session_id', '')}.json").read_text())
+        same = not (ref.get("harness") and entry.get("harness")) or ref["harness"] == entry["harness"]
+        if same and (Path(entry["root"]) / STATE_DIR).is_dir():
+            candidates.append(Path(entry["root"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    if (root() / STATE_DIR).is_dir() and root() not in candidates:
+        candidates.append(root())
+
+    declared = os.environ.get("DOCKET_ROLE", "").strip()
+    for candidate in candidates:
+        os.chdir(candidate)
+        if not (candidate / STATE_DIR / "watch.conf").is_file():
+            continue
+        roles = [declared] if declared else native_bound_roles(ref)
+        if len(roles) == 1 and roles[0] in KNOWN_EVENT_ROLES:
+            print(f"{candidate}\t{roles[0]}")
+            return
+    for candidate in candidates:
+        if (candidate / STATE_DIR / "conversations").is_dir():
+            print(f"{candidate}\t")
+            return
 
 
 def inbox_ack(a: argparse.Namespace, d: Path) -> None:

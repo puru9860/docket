@@ -121,6 +121,20 @@ Pickup prints every unread message from others.
 A wake goes only to the floor holder, or to the invoker after a conclusion or a turn-limit pause.
 A replacement event is bookkeeping and wakes nobody unless it records `withdrew: N`, a live proposal it withdrew; even then only the member who must act next is woken, such as the invoker reporting a cap pause.
 
+### Spawns
+
+`docket spawn` lets an agent hand tasks to fresh agents and collect their answers, without a run, roles, gates, or Git evidence.
+It is protocol `spawn-v1` under `.docket/conversations/<id>/`, so participant binding, receipts, leased announcements, the Stop hook, and `hook-resolve` serve it unchanged.
+`discussion.mdx` holds the roster (`invoker` first, then one to eight agents), `wake`, `max_parallel`, flat `<name>_harness` and `<name>_model` requests, and `<name>_brief`, the digest of `briefs/<name>.md`.
+The briefs land before the document that pins them, and a brief whose bytes moved reads as `DAMAGED`.
+
+Messages are chained like discussions, with four kinds: an agent's `result` or `blocked` to the invoker, the invoker's `message` follow-up to one agent, and `close` to all.
+`spawn_rules` replays each agent's state from them: `pending` until it answers once, and `pending` again after a follow-up; a second answer to one task reads as `DAMAGED`.
+An agent's pickup holds its own brief and what is addressed to it, never another agent's brief or answer, so agents stay blind to each other unless the invoker passes something on.
+The invoker is woken per answer under `wake: each`, and under `wake: all` only once every agent has answered; a block, or a freed slot with queued agents under `max_parallel`, wakes it regardless.
+An agent is woken only for a follow-up; its brief reaches it in the launch prompt.
+Docket records and renders prompts but never claims it launched a harness: the invoker starts each agent in a visible session.
+
 ## Data model
 
 ```
@@ -1471,7 +1485,9 @@ Three mechanical guards came out of it.
 Inside a harness, `docket watch` refuses a `--timeout` under 590 seconds, OpenCode's longest useful window, because anything shorter only re-enters the model to start the same wait; the hook is exempt.
 Under Codex the watcher says whether the installed Stop hook serves the session or is inert because the session's own `DOCKET_ROLE` is missing, which is how that orchestrator lost its zero-cost wait: the playbook created its tab without the variable.
 A 2026-10-10 five-role run showed the same waste in the planner the user starts by hand: it has no `DOCKET_ROLE`, so its hook stayed inert and it polled `docket watch` one model turn about every 33 seconds, about a quarter of the run's tokens.
-`wake.sh` now falls back to `docket hook-role`, which names the one role whose native registration (written by `docket arm` in that session) matches the harness session id.
+`wake.sh` now falls back to `docket hook-resolve`, which names the one role whose native registration (written by `docket arm` in that session) matches the harness session id.
+On 2026-11-16 a planner started in a parent project and armed in a nested one was never woken for two budget escalations: the hook walked up from the launch directory to the parent's older `.docket`, found no binding, and exited 0 without a failure record.
+A native arm or discussion join now records the session's root under `$XDG_STATE_HOME/docket/hook-roots/<session>.json`, and `hook-resolve` tries that root before the walked one, printing the root and role the hook then watches.
 The session id is the identity there: Codex runs commands under a shared app-server whose pid proves nothing, so an unknown process on either side never reads as a restarted session generation.
 And `docket status` tells a session that re-reads an unchanged status how many times it has, keyed by harness session under `.status-seen/`, which is not delivery state.
 When a Codex session plays or is assigned a role, `docket status` also shows the account's Codex usage windows, taking the highest use per current window across the newest local rollouts because one session can log a stale snapshot after newer ones.
@@ -1799,16 +1815,18 @@ Tests that read the CLI's constants or source read every package module through 
 | `templates` | `TEMPLATES` dict and `template()`, which honours per-project overrides |
 | `feedback` | `feedback_log_path`, `log_feedback`, `machine_feedback` |
 | `hook_config` | shared defensive Stop-hook recognition, local Codex JSON/TOML and Antigravity hooks.json configuration, runtime skill-copy comparison |
-| `sessions` | `harness_session`, `calling_harness`, `opencode_running_session`, `note_command_session`, `run_harness_sessions`, `session_usage`, `archive_session`, `collect_run_usage`, `cmd_usage` |
+| `sessions` | `harness_session`, `calling_harness`, `opencode_running_session`, `note_command_session`, `run_harness_sessions`, `session_usage`, `archive_session`, `collect_run_usage`, `cmd_usage`, `note_hook_root` |
 | `discussion_groups` | group roster and name validation, floor and proposal replay, generation-bound pending acceptance, outcome settlement, wake ownership, group prompt text |
-| `discussions` | independent peer transcript, participant binding, message and conclusion transitions, receipt and wake delivery, `cmd_discuss` |
+| `spawn_rules` | spawn roster and agent parsing, per-agent answer replay, launch queue, write transitions, invoker wake policy |
+| `discussions` | independent peer transcript, participant binding, message and conclusion transitions, receipt and wake delivery, spawn view and unread filter, `cmd_discuss` |
+| `spawns` | spawn start with pinned briefs, agent prompts, answers and follow-ups, pickup, results, `cmd_spawn` |
 | `models` | `record_outcome`, `task_model`, `model_scorecard`, `pending_reviews`, `model_review_packet`, `adopt_model_profile`, `cmd_models`, `cmd_feedback`, `import_operational_feedback` |
 | `assignments` | strict flat JSON config ingestion, recorded role resolution and sources, milestone overrides, draft inheritance and recovery, `cmd_config` |
 | `batches` | `milestone_dependency_problem`, `verification_fragment`, `batch_ready`, `frontier_ready`, `cmd_batch` |
 | `liveness` | session registrations, `dispatch_liveness`, `round_dispatched`, `live_dispatches`, `reconcile_dispatches`, `dispatch_dependencies_unmet` |
 | `five_role` | `note_correction`, `correction_budget`, `guard_correction_budget`, `open_escalation`, `open_escalations`, `escalation_events`, `run_complete_event`, `cmd_escalation`, `blocked_route`, `route_blocked`, `cmd_route`, `cmd_escalate_mode` |
 | `events` | `derive_events`, `reviewer_verifier_events`, `review_scope_states`, `review_readiness_events` |
-| `delivery` | `delivery_lock`, `delivery_log`, `check_registration`, `event_actionable`, `retire_event`, `ensure_pending`, `sweep_role`, `announce_delivered`, `paused_flag`, `claim_event`, `cmd_reconcile`, `cmd_inbox`, `cmd_session`, `inbox_ack`, `inbox_retry` |
+| `delivery` | `delivery_lock`, `delivery_log`, `check_registration`, `event_actionable`, `retire_event`, `ensure_pending`, `sweep_role`, `announce_delivered`, `paused_flag`, `claim_event`, `cmd_reconcile`, `cmd_inbox`, `cmd_session`, `inbox_ack`, `inbox_retry`, `cmd_hook_resolve` |
 | `signalling` | `ledger_for`, `delivered_keys`, `cmd_arm`, `cmd_disarm`, `cmd_watch`, `cmd_events`, `cmd_pickup` |
 | `health` | `execution_health`, `latest_verify_text`, `cmd_health` |
 | `gate` | `gate_problems`, shared by `cmd_submit` and changed-evidence re-review; `placeholder_problems`, `task_intent_problems`, `task_criterion_ids`, `parse_evidence_table`, `evidence_artifact_problems`, `evidence_problems` |

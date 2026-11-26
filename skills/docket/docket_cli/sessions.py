@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -1258,3 +1259,28 @@ def cmd_usage(a: argparse.Namespace) -> None:
         print(f"archived {len(archived)} session(s) under {Path(archived[0]).parent}")
     elif a.archive:
         print("nothing archived: the user-level feedback log is off, or no transcript was found")
+
+
+def hook_roots_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME", "").strip() or str(Path.home() / ".local" / "state")
+    return Path(base) / "docket" / "hook-roots"
+
+
+def note_hook_root(ref: dict | None) -> None:
+    """Remember the .docket root a native harness session armed or joined in.
+
+    The wake hook starts from the directory the harness was launched in, which
+    need not lie under this root: a session started in a parent project and then
+    armed in a nested one used to find the parent's .docket and stay inert.
+    """
+    sid = str((ref or {}).get("session_id", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", sid):
+        return
+    try:
+        ensure_private_dir(hook_roots_dir())
+        publish_json(hook_roots_dir() / f"{sid}.json", {
+            "harness": str(ref.get("harness", "")), "session_id": sid,
+            "root": str(root().resolve()), "at": stamp()})
+    except OSError as exc:
+        print(f"docket: could not record this session's wake root ({exc}); its Stop hook "
+              "finds .docket only from the directory the harness was launched in", file=sys.stderr)

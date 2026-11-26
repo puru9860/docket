@@ -1346,6 +1346,39 @@ class DocketCLI(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(0, silent.returncode, silent.stderr)
 
+    def test_wake_hook_serves_the_root_a_session_armed_below_its_launch_dir(self) -> None:
+        """Regression: a session launched in a parent project and armed in a nested one stayed inert.
+
+        The hook walked up from the launch directory to the parent's older .docket,
+        found no binding there, and exited 0, so an escalation never woke the planner.
+        """
+        parent = self.root
+        self.root = parent / "nested"
+        self.root.mkdir()
+        self.init()
+        run = self.assign()
+        self.fill_task(run / "T01-task.mdx")
+        self.fill_task_report(run / "T01-report-01.mdx")
+        self.cli("submit", "demo", "T01")
+        (parent / ".docket").mkdir()
+        (parent / ".docket" / "watch.conf").write_text("older orchestrator\n")
+        session = {"CLAUDE_CODE_SESSION_ID": "sess-nested", "CLAUDE_PID": str(os.getpid())}
+        self.cli_env(session, "arm", "demo", "--role", "orchestrator")
+
+        def hook(sid: str) -> subprocess.CompletedProcess:
+            env = os.environ | session | {"CLAUDE_CODE_SESSION_ID": sid,
+                                          "CLAUDE_PROJECT_DIR": str(parent),
+                                          "DOCKET_WATCH_TIMEOUT": "0"}
+            return subprocess.run([str(HOOK)], cwd=parent, env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True)
+        woken = hook("sess-nested")
+        self.assertEqual(2, woken.returncode, woken.stderr)
+        self.assertIn("review batch ready", woken.stderr)
+        # A session that armed nothing still resolves only from where it was launched.
+        idle = hook("sess-other")
+        self.assertEqual(0, idle.returncode, idle.stderr)
+        self.assertEqual("", idle.stderr)
+
     def test_test_environment_strips_role_and_wake_config(self) -> None:
         """Regression: no test inherits the caller's role or wake configuration.
 
@@ -8662,10 +8695,8 @@ class DocketCLI(unittest.TestCase):
         self.assertIn("milestone batch M1 ready", reviewer.stderr)
         reviewer_peek = self.cli("events", "demo", "--role", "reviewer", "--peek").stdout
         self.assertIn("batch:M1:ready:1", reviewer_peek)
-        # The hook script itself routes all four roles.
-        hook_text = HOOK.read_text()
-        for role in ("planner", "orchestrator", "verifier", "reviewer"):
-            self.assertIn(role, hook_text)
+        # The hook routes through the CLI's role resolution, not a list of its own.
+        self.assertIn("hook-resolve", HOOK.read_text())
 
     def test_probe_rejects_negative_and_requires_positive(self) -> None:
         """Only a positively verified queue reports unattended; everything else stays manual."""

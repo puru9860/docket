@@ -14,11 +14,13 @@ from .profiles import PROFILE_TOKEN_BUDGET
 from .sessions import cmd_usage, note_command_session
 from .discussion_groups import participant_name
 from .discussions import DISCUSSION_PARTICIPANTS, cmd_discuss
+from .spawns import cmd_spawn
+from .spawn_rules import SPAWN_AGENTS, SPAWN_WAKES
 from .models import cmd_feedback, cmd_models
 from .assignments import cmd_config
 from .policy import ASSIGNMENT_ROLES
 from .five_role import ROUTE_TABLE, cmd_escalate_mode, cmd_escalation, cmd_route
-from .delivery import cmd_hook_role, cmd_inbox, cmd_reconcile, cmd_session
+from .delivery import cmd_hook_resolve, cmd_inbox, cmd_reconcile, cmd_session
 from .signalling import cmd_arm, cmd_disarm, cmd_events, cmd_instruct, cmd_pickup, cmd_watch
 from .health import cmd_health
 from .submission import cmd_submit
@@ -143,6 +145,43 @@ def main() -> None:
     q.add_argument("--timeout", type=int, default=28800)
     q.add_argument("--interval", type=int, default=5)
     q.set_defaults(fn=cmd_discuss)
+
+    q = sub.add_parser("spawn", help="hand tasks to fresh, independent agents and collect their answers")
+    q.add_argument("spawn", nargs="?", help="stable spawn ID, e.g. S01")
+    g = q.add_mutually_exclusive_group()
+    g.add_argument("--start", action="store_true", help="record the agents, their briefs, and launch prompts")
+    g.add_argument("--join", action="store_true", help="bind this harness session to an agent")
+    g.add_argument("--result", action="store_true", help="agent: return the answer to its task")
+    g.add_argument("--blocked", action="store_true", help="agent: say exactly why the task cannot be done")
+    g.add_argument("--send", action="store_true", help="invoker: send a follow-up --to one agent")
+    g.add_argument("--close", action="store_true", help="invoker: close the spawn with a reason")
+    g.add_argument("--pickup", action="store_true", help="read what is addressed to you and record receipt")
+    g.add_argument("--results", action="store_true", help="show every agent's latest answer")
+    g.add_argument("--read", action="store_true", help="inspect the whole transcript without consuming it")
+    g.add_argument("--watch", action="store_true", help="wait for something addressed to you; exits 2 on wake")
+    g.add_argument("--prompt", action="store_true", help="render an agent's launch prompt")
+    g.add_argument("--list", action="store_true", help="list spawns and how many agents answered")
+    q.add_argument("--as", dest="as_participant", type=participant_name, default="", metavar="NAME",
+                   help="the agent's name; invoker by default for --send, --close, --pickup, --watch")
+    q.add_argument("--session", default="", help="explicit session ID; otherwise identify this harness")
+    q.add_argument("--replace", action="store_true", help="replace an agent's dead session at join")
+    q.add_argument("--to", type=participant_name, default="", metavar="NAME", help="follow-up recipient")
+    q.add_argument("--agent", action="append", default=[], metavar="NAME:HARNESS[:MODEL]",
+                   help=f"{SPAWN_AGENTS[0]} to {SPAWN_AGENTS[1]} agents to start with --start")
+    q.add_argument("--brief", action="append", default=[], metavar="NAME=FILE",
+                   help="one agent's own task brief, instead of the shared --message-file")
+    q.add_argument("--topic", default="", help="one-line label for listings")
+    q.add_argument("--wake", choices=SPAWN_WAKES, default="each",
+                   help="wake the invoker on each answer, or once all agents answered (a block always wakes)")
+    q.add_argument("--max-parallel", type=int, default=0,
+                   help="agents working at once; the rest are queued until a slot frees (0: no cap)")
+    text_input = q.add_mutually_exclusive_group()
+    text_input.add_argument("--message", default="", help="shared brief, answer, follow-up, or close reason")
+    text_input.add_argument("--message-file", default="", help="read exact text from a file")
+    q.add_argument("--json", action="store_true", help="inspect the structured view")
+    q.add_argument("--timeout", type=int, default=28800)
+    q.add_argument("--interval", type=int, default=5)
+    q.set_defaults(fn=cmd_spawn)
 
     q = sub.add_parser("conduct", help="drive quick milestone workers in Herdr without model tokens")
     q.add_argument("run")
@@ -605,8 +644,9 @@ def main() -> None:
     q.add_argument("--timeout", type=int, default=28800)
     q.set_defaults(fn=cmd_watch)
 
-    q = sub.add_parser("hook-role", help="print the role the wake hook serves for this harness session")
-    q.set_defaults(fn=cmd_hook_role)
+    q = sub.add_parser("hook-resolve",
+                       help="print the .docket root and role the wake hook serves for this harness session")
+    q.set_defaults(fn=cmd_hook_resolve)
 
     q = sub.add_parser("events", help="inspect a role's pending events without consuming them")
     q.add_argument("run")

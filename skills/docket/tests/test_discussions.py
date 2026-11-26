@@ -366,6 +366,37 @@ print('native dialogue received')
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("native dialogue received", result.stdout)
 
+    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "native start identity requires Linux procfs")
+    def test_native_hook_launched_in_a_parent_project_finds_the_nested_discussion(self):
+        """Regression: the hook walked up from its launch directory to a parent's .docket."""
+        nested = self.root / "nested"
+        (nested / ".docket").mkdir(parents=True)
+        (self.root / ".docket").mkdir()
+        wrapper = self.root / "codex"
+        wrapper.symlink_to(sys.executable)
+        script = '''
+import os, subprocess, sys
+binary, hook, parent, nested = sys.argv[1:]
+native = dict(os.environ)
+clean = {k: v for k, v in native.items() if not k.startswith("CODEX_")}
+def cli(args, env=native):
+    p = subprocess.run([sys.executable, binary, 'discuss', 'C01', *args], cwd=nested, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+cli(['--start', '--topic', 'Topic', '--message', 'Context', '--harness', 'claude'])
+cli(['--join', '--as', 'peer', '--session', 'peer'], clean)
+cli(['--send', '--as', 'peer', '--session', 'peer', '--reply-to', '0', '--message', 'Peer reply'], clean)
+wake = subprocess.run(['bash', hook], cwd=parent, env={**native, 'DOCKET_WATCH_TIMEOUT': '0'}, capture_output=True, text=True)
+assert wake.returncode == 2, (wake.returncode, wake.stderr)
+assert '[agent:peer]' in wake.stderr
+print('nested dialogue received')
+'''
+        result = subprocess.run([str(wrapper), "-c", script, str(DISCUSSION_BIN), str(DISCUSSION_HOOK),
+                                 str(self.root), str(nested)],
+                                cwd=self.root, env={**self.env, "CODEX_THREAD_ID": "nested-session"},
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("nested dialogue received", result.stdout)
+
     def test_coding_hook_receives_discussion_without_consuming_role_events(self):
         self.start()
         self.send("peer", 0)

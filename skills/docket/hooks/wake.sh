@@ -31,50 +31,59 @@
 # Disarm: docket disarm R01
 set -u
 
-ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
+START="${CLAUDE_PROJECT_DIR:-$PWD}"
+START="$(cd "$START" 2>/dev/null && pwd -P)" || exit 0
 # Match paths.root(): choose the nearest .docket ancestor, including non-Git
-# workspace parents that explicitly hold several declared checkouts.
-ROOT="$(cd "$ROOT" 2>/dev/null && pwd -P)" || exit 0
+# workspace parents that explicitly hold several declared checkouts. This is
+# only the fallback and the place a resolve failure is recorded.
+ROOT="$START"
 while [ ! -d "$ROOT/.docket" ] && [ "$ROOT" != / ]; do
   ROOT="${ROOT%/*}"
   [ -n "$ROOT" ] || ROOT=/
 done
-CONF="$ROOT/.docket/watch.conf"
+HOOK_ROOTS="${XDG_STATE_HOME:-$HOME/.local/state}/docket/hook-roots"
+[ -d "$ROOT/.docket" ] || [ -d "$HOOK_ROOTS" ] || exit 0
 DOCKET="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/docket"
-
-# A session started by hand (usually the planner) has no DOCKET_ROLE; serve the
-# one role it armed natively in this session, so it never has to poll.
-role="${DOCKET_ROLE:-}"
-if [ -f "$CONF" ] && [ -z "$role" ]; then
-  role="$(cd "$ROOT" && python3 "$DOCKET" hook-role 2>/dev/null)" || role=""
-fi
-
-watch_args=(discuss --watch-joined)
-HOOK_RECIPIENT=discussion
-if [ -f "$CONF" ] && [ -n "$role" ]; then
-  case "$role" in
-    planner|orchestrator|implementor|verifier|reviewer|coordinator|checker)
-      watch_args=(watch --armed --role "$role")
-      HOOK_RECIPIENT="$role" ;;
-    *) exit 0 ;;
-  esac
-elif [ ! -d "$ROOT/.docket/conversations" ]; then
-  exit 0
-fi
-cd "$ROOT" || exit 0
-
-FAILURE="$ROOT/.docket/hook-failure-$HOOK_RECIPIENT"
 
 # The CLI is stdlib-only; avoid uv cache and network state in the wake path.
 launch=(python3 "$DOCKET")
 
 # A sandbox may refuse the temp directory; .docket is known to be writable here.
 ERR="$(mktemp "${TMPDIR:-/tmp}/docket-wake.XXXXXX" 2>/dev/null)" \
-  || ERR="$ROOT/.docket/.wake-$HOOK_RECIPIENT.$$"
+  || ERR="$ROOT/.docket/.wake-${DOCKET_ROLE:-hook}.$$"
 trap 'rm -f "$ERR"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+record_failure() {
+  {
+    printf 'at: %s\nexit: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
+    tail -n 5 "$ERR"
+  } >"$FAILURE" 2>/dev/null
+  printf 'docket wake hook failed (exit %s); see %s\n' "$1" "$FAILURE" >&2
+  exit 1
+}
+
+# The harness launch directory need not lie under the .docket root this session
+# armed in (a planner started in a parent project and armed in a nested one), so
+# the session's recorded root wins over the walk. It reads the Stop payload, which
+# names the session for harnesses that do not export it, and prints ROOT<TAB>ROLE;
+# an empty role means watch joined discussions, and no output means stay inert.
+FAILURE="$ROOT/.docket/hook-failure-${DOCKET_ROLE:-hook}"
+resolved="$(cd "$START" && "${launch[@]}" hook-resolve 2>"$ERR")" || record_failure "$?"
+[ -n "$resolved" ] || exit 0
+ROOT="${resolved%%$'\t'*}"
+role="${resolved#*$'\t'}"
+if [ -n "$role" ]; then
+  watch_args=(watch --armed --role "$role")
+  HOOK_RECIPIENT="$role"
+else
+  watch_args=(discuss --watch-joined)
+  HOOK_RECIPIENT=discussion
+fi
+cd "$ROOT" || exit 0
+FAILURE="$ROOT/.docket/hook-failure-$HOOK_RECIPIENT"
 
 # Watch this recipient's registered runs and role. DOCKET_RUN can narrow that
 # binding, or explicitly select runs for a terminal hook; DOCKET_SESSION selects
@@ -94,9 +103,4 @@ case "$code" in
      code=1 ;;
   0) rm -f "$FAILURE"; exit 0 ;;
 esac
-{
-  printf 'at: %s\nexit: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code"
-  tail -n 5 "$ERR"
-} >"$FAILURE" 2>/dev/null
-printf 'docket wake hook failed (exit %s); see %s\n' "$code" "$FAILURE" >&2
-exit 1
+record_failure "$code"
