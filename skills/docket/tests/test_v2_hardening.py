@@ -2636,7 +2636,7 @@ class V2HardeningTests(unittest.TestCase):
 
         # R6-P1-7: Tracked .docket/.checkout-owner.json in explicit tree is rejected cleanly
         (proj / CHECKOUT_NONCE_RELPATH).parent.mkdir(parents=True, exist_ok=True)
-        (proj / CHECKOUT_NONCE_RELPATH).write_text('{"forged":true}\n', encoding="utf-8")
+        (proj / CHECKOUT_NONCE_RELPATH).write_text('{"repo_marker":true}\n', encoding="utf-8")
         subprocess.run(["git", "add", "-f", str(CHECKOUT_NONCE_RELPATH)], cwd=proj, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "tracked-marker"], cwd=proj, check=True)
         with self.assertRaises(ValidationError) as ctx_trk:
@@ -2655,7 +2655,7 @@ class V2HardeningTests(unittest.TestCase):
         aside_dir = st.data_root / "user-aside"
         orig_rename = os.rename
 
-        def evil_rename(src: object, dst: object) -> None:
+        def swap_rename(src: object, dst: object) -> None:
             # Swap directory ONLY on the quarantine rename inside cleanup (or simulate race before move?):
             # Move original away & drop user dir right before cleanup moves swap_dir to quarantine!
             if Path(src) == swap_dir and ".docket-rm-" in Path(dst).name:
@@ -2664,7 +2664,7 @@ class V2HardeningTests(unittest.TestCase):
                 (swap_dir / "precious.txt").write_text("user data", encoding="utf-8")
             orig_rename(src, dst)
 
-        with mock.patch("docket_cli.common.os.rename", side_effect=evil_rename):
+        with mock.patch("docket_cli.common.os.rename", side_effect=swap_rename):
             c_res = cleanup_run_workdirs(
                 st.data_root, run2["run_id"], load_managed_records=lambda: st.get_managed_checkouts(run2["run_id"])
             )
@@ -2926,6 +2926,103 @@ class V2HardeningTests(unittest.TestCase):
         reap_blks = [b for b in loop_res["blocked"] if b.get("code") == "REAP_FAILED" and b.get("pane_id") == "w1:pBL"]
         self.assertEqual(len(reap_blks), 1)
         self.assertEqual(reap_blks[0].get("session_id"), "ses_badlist")
+
+    def test_round8_paneless_planner_relaunch_backoff_and_leftover_tmp(self) -> None:
+        from docket_cli.common import cleanup_run_workdirs
+
+        # R7-1: Pane-less planner with planner_harness set splits 1 pane, starts 1 agent, and delivers run.ready_to_finish!
+        proj = self.root / "proj_r8"
+        proj.mkdir()
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="R8", goal="R8", role_mode="2-role", planner_harness="claude")
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+        eng.submit_round("builder", r["run_id"], "M1", summary="OK")
+        eng.decide_round("reviewer", r["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK")
+        register_session_hook(st, role="planner", run_id=r["run_id"], harness_session_ref="nat-r8", state_dir=self.root / "st_r8")
+        with st.write_tx() as conn:
+            ev_fin = st.emit_event(conn, "run", r["run_id"], "run.ready_to_finish", target_role="planner")
+
+        counts = {"split": 0, "start": 0}
+        prompts: list[str] = []
+
+        def r8_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pPL"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                counts["split"] += 1
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pPL"}}}), "")
+            if args[:2] == ["agent", "start"]:
+                counts["start"] += 1
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            if args[:2] == ["agent", "get"]:
+                if counts["start"] == 0:
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle", "pane_id": "w:pPL"}}}), "")
+            if args[:2] == ["agent", "prompt"]:
+                prompts.append(args[3])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond = Conductor(st, HerdrClient(proj, runner=r8_runner), config_dir=self.root / "cfg_r8", state_dir=self.root / "st_r8", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        res = cond.step(after_event_id=ev_fin - 1, auto_launch=True)
+        self.assertEqual(counts["split"], 1)
+        self.assertEqual(counts["start"], 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(res["blocked"], [])
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE workflow_id = ? AND role = 'planner'", (r["run_id"],)).fetchone()["pane_id"], "w:pPL")
+
+        # R7-3: Failed relaunch of a herdr_prompt delivery resets method to launch_pending (uses nudge_backoff_s, not 420s!)
+        sb = CollabEngine(st).create_spawn_batch("planner", workers=[{"worker_name": "w_r8", "harness": "codex", "brief": "Retry me"}])
+        w_sid = sb["spawns"][0]["session_id"]
+        with st.read_tx() as conn:
+            ev_sb = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? ORDER BY event_id DESC LIMIT 1", (sb["batch_id"],)).fetchone()["event_id"]
+        sha_w = st.put_blob("full brief")
+        with st.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES ('dlv_r8', ?, ?, 1, ?, 'herdr_prompt', 'failed', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (ev_sb, w_sid, sha_w),
+            )
+
+        def fail_start_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pW8"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pW8"}}}), "")
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            if args[:2] == ["agent", "start"]:
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "waiting"}}))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_b = Conductor(st, HerdrClient(proj, runner=fail_start_runner), config_dir=self.root / "cfg_r8", state_dir=self.root / "st_r8", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        cond_b.step(after_event_id=ev_sb, auto_launch=True)
+        with st.read_tx() as conn:
+            dlv_r8 = conn.execute("SELECT method, status, attempt FROM deliveries WHERE delivery_id = 'dlv_r8'").fetchone()
+            self.assertEqual((dlv_r8["method"], dlv_r8["status"], dlv_r8["attempt"]), ("launch_pending", "pending", 2))
+
+        # R7-2: Leftover .docket-bak-old dir in checkouts/<run_id>/ is surfaced in errors and preserved!
+        chk_dir = st.data_root / "checkouts" / r["run_id"]
+        leftover = chk_dir / ".docket-bak-old"
+        leftover.mkdir(parents=True)
+        (leftover / "kept.txt").write_text("keep", encoding="utf-8")
+        c_left = cleanup_run_workdirs(st.data_root, r["run_id"])
+        self.assertTrue((leftover / "kept.txt").exists())
+        self.assertTrue(any(".docket-bak-old" in err for err in c_left["errors"]))
 
 
 if __name__ == "__main__":

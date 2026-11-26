@@ -233,6 +233,7 @@ class Conductor:
                     except HerdrError:
                         pass
 
+            split_this_call = False
             if not pane_id:
                 anchor_pane = self._find_or_create_anchor_pane()
                 bin_dir = str(_DOCKET_BIN.parent)
@@ -291,6 +292,7 @@ class Conductor:
                             (pane_id, utc_now(), session_id, generation),
                         )
                         upd_rowcount = upd_pane.rowcount
+                        split_this_call = True
                 if not lease_ok or upd_rowcount == 0:
                     try:
                         self.herdr.close_pane(pane_id)
@@ -337,7 +339,7 @@ class Conductor:
                         "ready": False,
                         "error": "agent is blocked waiting for interactive confirmation",
                     }
-            elif shares_planner:
+            elif shares_planner and not split_this_call:
                 return {
                     "session_id": session_id,
                     "agent_name": agent_name,
@@ -940,7 +942,7 @@ class Conductor:
                     "next_retry_at": float(cur_obj.get("next_retry_at", 0.0)),
                     "error": str(cur_obj.get("error") or ""),
                     "claim_holder": reap_claim,
-                    "claim_expires_at": now_tx + 60.0,
+                    "claim_expires_at": now_tx + 120.0,
                 }
                 conn.execute(
                     """
@@ -1354,7 +1356,7 @@ class Conductor:
                         continue
 
             prev_method = str(row["method"] or "")
-            fail_method = "launch_pending" if prev_method in {"stop_hook", "launch_pending"} else "herdr_fallback"
+            fail_method = "launch_pending"
             if prev_method in {"stop_hook", "launch_pending"}:
                 payload_text = self._build_event_prompt(ev_obj, ses_full)
                 new_payload_sha = self.store.put_blob(payload_text)

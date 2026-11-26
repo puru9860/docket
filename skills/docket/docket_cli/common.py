@@ -217,6 +217,9 @@ def cleanup_run_workdirs(
                     if child.is_symlink():
                         continue
                     if child.name.startswith((".docket-rm-", ".docket-bak-")):
+                        errors.append(
+                            f"{child}: leftover temporary directory from interrupted cleanup/export; inspect and remove manually"
+                        )
                         continue
                     if child.is_file() and child.name.startswith(".") and child.name.endswith(".docket-owner"):
                         # Remove orphaned legacy v2-r2 sibling markers whose checkout dir is gone.

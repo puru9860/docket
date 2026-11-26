@@ -621,14 +621,6 @@ def diff_trees(
         index_path.unlink(missing_ok=True)
 
 
-def _is_recorded_managed_checkout(store: DocketStore, run_id: str | None, target: Path) -> bool:
-    """Verify target matches Docket's stored (dev, ino) AND per-export nonce identity."""
-    if not run_id:
-        return False
-    rec = store.get_managed_checkout(run_id, target.name)
-    return verify_managed_checkout_identity(target, rec, expected_run_id=run_id)
-
-
 def export_checkout(
     store: DocketStore,
     repo_info: dict[str, str],
