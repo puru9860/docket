@@ -577,6 +577,31 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
 
             wf_kind = str(ses["workflow_kind"])
             wf_id = str(ses["workflow_id"])
+            if args.cmd == "ack-pickup" and getattr(args, "session", None) != env_session_id:
+                raise AuthError(
+                    "SCOPE_MISMATCH",
+                    f"Bound session {env_session_id!r} cannot acknowledge delivery for session {getattr(args, 'session', None)!r}.",
+                )
+            if args.cmd == "session" and getattr(args, "subcmd", None) == "register":
+                req_sid = getattr(args, "session_id", None)
+                req_role = getattr(args, "role", None)
+                req_rid = getattr(args, "run_id", None)
+                if req_sid is not None and req_sid != env_session_id:
+                    raise AuthError(
+                        "SCOPE_MISMATCH",
+                        f"Bound session {env_session_id!r} cannot register session {req_sid!r}.",
+                    )
+                if req_role is not None and req_role != bound_role:
+                    raise AuthError(
+                        "CALLER_MISMATCH",
+                        f"Bound session {env_session_id!r} has role {bound_role!r}, cannot register role {req_role!r}.",
+                    )
+                if req_rid is not None and (wf_kind != "run" or req_rid != wf_id):
+                    raise AuthError(
+                        "SCOPE_MISMATCH",
+                        f"Bound session {env_session_id!r} cannot register against run {req_rid!r}.",
+                    )
+
             if wf_kind == "run":
                 if args.cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer"}:
                     if args.cmd == "run" and getattr(args, "subcmd", None) == "create":
@@ -589,22 +614,61 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
                             "SCOPE_MISMATCH",
                             f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
                         )
-                    target_ms = getattr(args, "milestone", None)
-                    if ses["milestone_id"] is not None and target_ms is not None:
-                        ms_row = conn.execute(
-                            "SELECT milestone_id FROM milestones WHERE run_id = ? AND (milestone_id = ? OR code = ?)",
-                            (wf_id, target_ms, target_ms),
-                        ).fetchone()
-                        if ms_row is None or str(ms_row["milestone_id"]) != str(ses["milestone_id"]):
-                            raise AuthError(
-                                "SCOPE_MISMATCH",
-                                f"Bound session {env_session_id!r} is scoped to milestone {ses['milestone_id']!r}, not {target_ms!r}.",
-                            )
-                elif args.cmd in {"discuss", "spawn"} and getattr(args, "subcmd", None) == "create":
-                    if target_run_id is not None and target_run_id != wf_id:
+                    if bound_role != "planner" and ses["milestone_id"] is not None:
+                        target_ms = getattr(args, "milestone", None)
+                        if target_ms is not None:
+                            ms_row = conn.execute(
+                                "SELECT milestone_id FROM milestones WHERE run_id = ? AND (milestone_id = ? OR code = ?)",
+                                (wf_id, target_ms, target_ms),
+                            ).fetchone()
+                            if ms_row is None or str(ms_row["milestone_id"]) != str(ses["milestone_id"]):
+                                raise AuthError(
+                                    "SCOPE_MISMATCH",
+                                    f"Bound session {env_session_id!r} is scoped to milestone {ses['milestone_id']!r}, not {target_ms!r}.",
+                                )
+                        elif args.cmd == "answer":
+                            q_row = conn.execute(
+                                "SELECT milestone_id FROM questions WHERE run_id = ? AND code = ?",
+                                (target_run_id or wf_id, getattr(args, "question", None)),
+                            ).fetchone()
+                            if q_row is None or str(q_row["milestone_id"]) != str(ses["milestone_id"]):
+                                raise AuthError(
+                                    "SCOPE_MISMATCH",
+                                    f"Bound session {env_session_id!r} cannot answer question {getattr(args, 'question', None)!r} outside milestone {ses['milestone_id']!r}.",
+                                )
+                elif args.cmd == "discuss":
+                    subc = getattr(args, "subcmd", None)
+                    if subc == "create" and target_run_id is not None and target_run_id != wf_id:
                         raise AuthError(
                             "SCOPE_MISMATCH",
                             f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
+                        )
+                    if subc in {"post", "conclude"}:
+                        if bound_role != "planner":
+                            raise AuthError(
+                                "SCOPE_MISMATCH",
+                                f"Milestone-scoped session {env_session_id!r} ({bound_role!r}) cannot mutate discussions.",
+                            )
+                        c_row = conn.execute(
+                            "SELECT run_id FROM conversations WHERE conversation_id = ?",
+                            (getattr(args, "conversation", None),),
+                        ).fetchone()
+                        if c_row is None or str(c_row["run_id"] or "") != wf_id:
+                            raise AuthError(
+                                "SCOPE_MISMATCH",
+                                f"Bound run session {env_session_id!r} cannot mutate unrelated discussion {getattr(args, 'conversation', None)!r}.",
+                            )
+                elif args.cmd == "spawn":
+                    subc = getattr(args, "subcmd", None)
+                    if subc == "create" and target_run_id is not None and target_run_id != wf_id:
+                        raise AuthError(
+                            "SCOPE_MISMATCH",
+                            f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
+                        )
+                    if subc in {"complete", "fail"}:
+                        raise AuthError(
+                            "SCOPE_MISMATCH",
+                            f"Run-bound session {env_session_id!r} cannot complete or fail spawn tasks.",
                         )
             elif wf_kind == "discuss":
                 if args.cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer", "limitation", "spawn"}:

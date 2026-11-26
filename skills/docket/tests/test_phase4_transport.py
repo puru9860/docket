@@ -597,11 +597,14 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(list(dst_skill.rglob("__pycache__")), [])
         self.assertTrue(bool(stat.S_IMODE((dst_skill / "bin" / "docket").stat().st_mode) & stat.S_IXUSR))
 
-        # finish_run cleans temporary checkouts directory for run_id
+        # finish_run cleans temporary owned checkouts directory for run_id
+        from docket_cli.common import CHECKOUT_OWNER_FILE
+
         run = self.engine.create_run("planner", title="Cleanup", goal="Test cleanup")
         rid = run["run_id"]
         chk_dir = self.store.data_root / "checkouts" / rid / "M01-r1-candidate"
         chk_dir.mkdir(parents=True, exist_ok=True)
+        (chk_dir / CHECKOUT_OWNER_FILE).write_text('{"docket_managed": true}\n', encoding="utf-8")
         (chk_dir / "file.txt").write_text("temp", encoding="utf-8")
 
         fin = self.engine.finish_run("planner", rid)

@@ -523,6 +523,17 @@ class DocketStore:
             """
             UPDATE questions
             SET round_id = (
+                SELECT f.round_id
+                FROM findings f
+                WHERE f.finding_id = questions.finding_id
+            )
+            WHERE round_id IS NULL AND finding_id IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE questions
+            SET round_id = (
                 SELECT r.round_id
                 FROM milestones m
                 JOIN rounds r ON r.milestone_id = m.milestone_id AND r.round_number = m.current_round
@@ -530,8 +541,9 @@ class DocketStore:
             )
             WHERE status = 'open'
               AND round_id IS NULL
+              AND finding_id IS NULL
               AND milestone_id IS NOT NULL
-              AND kind IN ('holding_question', 'dispute_limitation', 'blocked_escalation', 'round_cap_escalation')
+              AND kind IN ('blocked_escalation', 'round_cap_escalation')
             """
         )
 
@@ -607,80 +619,112 @@ class DocketStore:
             conn.close()
 
         if needs_migrate:
-            mconn = self._connect(set_wal=True)
-            try:
-                f_ddl_row = mconn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
-                ).fetchone()
-                rebuild_findings = f_ddl_row is not None and "'waived'" not in str(f_ddl_row["sql"] or "")
-                if rebuild_findings:
-                    mconn.execute("PRAGMA foreign_keys = OFF")
-                self._begin_with_retry(mconn, "BEGIN IMMEDIATE")
-                try:
-                    if rebuild_findings:
-                        mconn.execute(
-                            """
-                            CREATE TABLE findings_v3 (
-                                finding_id TEXT PRIMARY KEY,
-                                round_id TEXT NOT NULL REFERENCES rounds(round_id),
-                                milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
-                                code TEXT NOT NULL,
-                                bucket TEXT NOT NULL CHECK (bucket IN ('in_scope_defect', 'holding_question', 'queued_note')),
-                                criterion_id TEXT,
-                                title TEXT NOT NULL,
-                                observation TEXT NOT NULL,
-                                paths_json TEXT NOT NULL DEFAULT '[]',
-                                baseline_reproduced INTEGER NOT NULL DEFAULT 0 CHECK (baseline_reproduced IN (0, 1)),
-                                limitation_id TEXT,
-                                status TEXT NOT NULL CHECK (
-                                    status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'waived', 'queued')
-                                ),
-                                resolution_note TEXT,
-                                created_at TEXT NOT NULL,
-                                updated_at TEXT NOT NULL,
-                                UNIQUE (round_id, code)
-                            )
-                            """
-                        )
-                        mconn.execute(
-                            """
-                            INSERT INTO findings_v3 (
-                                finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
-                                observation, paths_json, baseline_reproduced, limitation_id, status,
-                                resolution_note, created_at, updated_at
-                            )
-                            SELECT finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
-                                   observation, paths_json, baseline_reproduced, limitation_id, status,
-                                   resolution_note, created_at, updated_at
-                            FROM findings
-                            """
-                        )
-                        mconn.execute("DROP TABLE findings")
-                        mconn.execute("ALTER TABLE findings_v3 RENAME TO findings")
-                        mconn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_findings_milestone_status ON findings(milestone_id, status)"
-                        )
-                    self._migrate_schema_in_tx(mconn)
-                    if rebuild_findings:
-                        fk_errs = mconn.execute("PRAGMA foreign_key_check").fetchall()
-                        if fk_errs:
-                            raise StorageError(
-                                "MIGRATION_FK_ERROR",
-                                "Foreign key check failed after findings table migration.",
-                            )
-                    mconn.execute("COMMIT")
-                except BaseException:
-                    if mconn.in_transaction:
-                        mconn.execute("ROLLBACK")
-                    raise
-            finally:
-                if rebuild_findings:
-                    try:
-                        mconn.execute("PRAGMA foreign_keys = ON")
-                    except sqlite3.Error:
-                        pass
-                mconn.close()
+            self._open_and_migrate_db(authority_mode="planner-proxy", create_missing=False)
         self._schema_checked = True
+
+    def _open_and_migrate_db(
+        self, *, authority_mode: str = "planner-proxy", create_missing: bool = False
+    ) -> None:
+        mconn = self._connect(set_wal=True)
+        rebuild_findings = False
+        try:
+            f_ddl_row = mconn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+            ).fetchone()
+            rebuild_findings = f_ddl_row is not None and "'waived'" not in str(f_ddl_row["sql"] or "")
+            if rebuild_findings:
+                mconn.execute("PRAGMA foreign_keys = OFF")
+            self._begin_with_retry(mconn, "BEGIN IMMEDIATE")
+            try:
+                if create_missing:
+                    meta_tbl = mconn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+                    ).fetchone()
+                    if meta_tbl is not None:
+                        row = mconn.execute(
+                            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                        ).fetchone()
+                        if row is not None:
+                            try:
+                                found_int = int(str(row["value"]).strip())
+                            except ValueError as exc:
+                                raise StorageError(
+                                    "SCHEMA_VERSION_MISMATCH",
+                                    f"Unsupported schema_version {row['value']!r}; expected {SCHEMA_VERSION}.",
+                                ) from exc
+                            if found_int > SCHEMA_VERSION:
+                                raise StorageError(
+                                    "SCHEMA_VERSION_MISMATCH",
+                                    f"Unsupported schema_version {row['value']!r}; expected <= {SCHEMA_VERSION}.",
+                                    details={"found": row["value"], "expected": str(SCHEMA_VERSION)},
+                                )
+                    for stmt in SCHEMA_SQL.split(";"):
+                        clean_stmt = stmt.strip()
+                        if clean_stmt:
+                            mconn.execute(clean_stmt)
+                if rebuild_findings:
+                    mconn.execute(
+                        """
+                        CREATE TABLE findings_v3 (
+                            finding_id TEXT PRIMARY KEY,
+                            round_id TEXT NOT NULL REFERENCES rounds(round_id),
+                            milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+                            code TEXT NOT NULL,
+                            bucket TEXT NOT NULL CHECK (bucket IN ('in_scope_defect', 'holding_question', 'queued_note')),
+                            criterion_id TEXT,
+                            title TEXT NOT NULL,
+                            observation TEXT NOT NULL,
+                            paths_json TEXT NOT NULL DEFAULT '[]',
+                            baseline_reproduced INTEGER NOT NULL DEFAULT 0 CHECK (baseline_reproduced IN (0, 1)),
+                            limitation_id TEXT,
+                            status TEXT NOT NULL CHECK (
+                                status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'waived', 'queued')
+                            ),
+                            resolution_note TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            UNIQUE (round_id, code)
+                        )
+                        """
+                    )
+                    mconn.execute(
+                        """
+                        INSERT INTO findings_v3 (
+                            finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
+                            observation, paths_json, baseline_reproduced, limitation_id, status,
+                            resolution_note, created_at, updated_at
+                        )
+                        SELECT finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
+                               observation, paths_json, baseline_reproduced, limitation_id, status,
+                               resolution_note, created_at, updated_at
+                        FROM findings
+                        """
+                    )
+                    mconn.execute("DROP TABLE findings")
+                    mconn.execute("ALTER TABLE findings_v3 RENAME TO findings")
+                    mconn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_findings_milestone_status ON findings(milestone_id, status)"
+                    )
+                self._migrate_schema_in_tx(mconn, authority_mode=authority_mode)
+                if rebuild_findings:
+                    fk_errs = mconn.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_errs:
+                        raise StorageError(
+                            "MIGRATION_FK_ERROR",
+                            "Foreign key check failed after findings table migration.",
+                        )
+                mconn.execute("COMMIT")
+            except BaseException:
+                if mconn.in_transaction:
+                    mconn.execute("ROLLBACK")
+                raise
+        finally:
+            if rebuild_findings:
+                try:
+                    mconn.execute("PRAGMA foreign_keys = ON")
+                except sqlite3.Error:
+                    pass
+            mconn.close()
 
     def init_db(self, *, authority_mode: str = "planner-proxy") -> dict[str, Any]:
         """Initialize private directories, SQLite WAL schema, and metadata atomically."""
@@ -690,46 +734,7 @@ class DocketStore:
                 f"Unknown authority_mode {authority_mode!r}.",
             )
         self._ensure_dirs()
-        conn = self._connect(set_wal=True)
-        try:
-            self._begin_with_retry(conn, "BEGIN IMMEDIATE")
-            try:
-                meta_tbl = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
-                ).fetchone()
-                if meta_tbl is not None:
-                    row = conn.execute(
-                        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-                    ).fetchone()
-                    if row is not None:
-                        try:
-                            found_int = int(str(row["value"]).strip())
-                        except ValueError as exc:
-                            raise StorageError(
-                                "SCHEMA_VERSION_MISMATCH",
-                                f"Unsupported schema_version {row['value']!r}; expected {SCHEMA_VERSION}.",
-                            ) from exc
-                        if found_int > SCHEMA_VERSION:
-                            raise StorageError(
-                                "SCHEMA_VERSION_MISMATCH",
-                                f"Unsupported schema_version {row['value']!r}; expected <= {SCHEMA_VERSION}.",
-                                details={"found": row["value"], "expected": str(SCHEMA_VERSION)},
-                            )
-
-                for stmt in SCHEMA_SQL.split(";"):
-                    clean_stmt = stmt.strip()
-                    if clean_stmt:
-                        conn.execute(clean_stmt)
-
-                self._migrate_schema_in_tx(conn, authority_mode=authority_mode)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
-
+        self._open_and_migrate_db(authority_mode=authority_mode, create_missing=True)
         self._schema_checked = True
         os.chmod(self.db_path, 0o600)
         return self.db_info()
@@ -920,7 +925,7 @@ class DocketStore:
         payload_sha = sha256_json(payload)
 
         with self.write_tx() as conn:
-            if self.bound_session is not None and command not in {"session.register", "delivery.ack"}:
+            if self.bound_session is not None and command != "session.register":
                 from .errors import AuthError
 
                 bs_id = str(self.bound_session["session_id"])

@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from .common import atomic_write_bytes, ensure_private_dir, new_id, utc_now
+from .common import CHECKOUT_OWNER_FILE, atomic_write_bytes, ensure_private_dir, new_id, utc_now
 from .errors import StorageError, ValidationError
 from .storage import DocketStore
 
@@ -50,17 +50,29 @@ SHARED_DEP_DIRS: tuple[str, ...] = ("node_modules", ".venv", "venv")
 READONLY_DEP_DIRS: tuple[str, ...] = SHARED_DEP_DIRS
 
 
-def _resolve_global_excludes_file() -> str | None:
-    """Resolve user global gitignore / XDG ignore path without leaking caller Git overrides."""
+def _resolve_effective_excludes_file(repo_path: Path, repo_env: dict[str, str]) -> str | None:
+    """Resolve user/included global gitignore only when the repo itself does not set core.excludesFile."""
+    local_res = _run_git(
+        repo_path,
+        "config",
+        "--includes",
+        "--path",
+        "--get",
+        "core.excludesFile",
+        env=repo_env,
+        timeout=5,
+    )
+    if local_res.returncode == 0 and local_res.stdout.strip():
+        return None
+
     clean_env = {
         k: v
         for k, v in os.environ.items()
         if k not in GIT_CALLER_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)
     }
-    home_dir = Path(clean_env.get("HOME") or str(Path.home())).resolve()
     res = subprocess.run(
-        ["git", "config", "--global", "--path", "--get", "core.excludesFile"],
-        cwd=str(home_dir if home_dir.is_dir() else Path.cwd()),
+        ["git", "config", "--includes", "--path", "--get", "core.excludesFile"],
+        cwd=str(repo_path),
         env=clean_env,
         capture_output=True,
         text=True,
@@ -68,6 +80,7 @@ def _resolve_global_excludes_file() -> str | None:
     )
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip()
+    home_dir = Path(clean_env.get("HOME") or str(Path.home())).resolve()
     xdg_base = Path(clean_env.get("XDG_CONFIG_HOME") or (home_dir / ".config")).expanduser()
     xdg_ignore = xdg_base / "git" / "ignore"
     if xdg_ignore.is_file():
@@ -404,7 +417,7 @@ def capture_tree(
     index_path = _work_index_path(store, "cap", scope=scope)
     env = private_git_env(store, repo_info, index_path)
     filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
-    excludes_file = _resolve_global_excludes_file()
+    excludes_file = _resolve_effective_excludes_file(repo_path, env)
     excludes_args = ["-c", f"core.excludesFile={excludes_file}"] if excludes_file else []
     orig_index = Path(repo_info["git_dir"]) / "index"
 
@@ -568,8 +581,9 @@ def diff_trees(
         index_path.unlink(missing_ok=True)
 
 
-def _checkout_owner_marker(target: Path) -> Path:
-    return target.parent / f".{target.name}.docket-owner"
+def _has_checkout_owner(target: Path) -> bool:
+    marker = target / CHECKOUT_OWNER_FILE
+    return target.is_dir() and not target.is_symlink() and marker.is_file() and not marker.is_symlink()
 
 
 def export_checkout(
@@ -613,12 +627,11 @@ def export_checkout(
         )
 
     managed_replace = bool(allow_managed_replace and is_managed)
-    owner_marker = _checkout_owner_marker(target)
     if managed_replace:
-        if target.exists() and not owner_marker.is_file():
+        if target.exists() and not _has_checkout_owner(target):
             raise ValidationError(
                 "DEST_ALREADY_EXISTS",
-                f"Managed checkout destination {target} exists without Docket ownership marker; refusing overwrite.",
+                f"Managed checkout destination {target} exists without Docket ownership marker; remove it manually before replacing.",
             )
     else:
         if target.exists():
@@ -680,20 +693,20 @@ def export_checkout(
                 dst_dep.symlink_to(resolved_src)
 
         if managed_replace:
+            atomic_write_bytes(
+                staging / CHECKOUT_OWNER_FILE,
+                (json.dumps({"docket_managed": True, "name": target.name, "tree_sha": tree_sha}) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
             if target.exists():
-                if not owner_marker.is_file():
+                if not _has_checkout_owner(target):
                     raise ValidationError(
                         "DEST_ALREADY_EXISTS",
-                        f"Managed checkout destination {target} exists without Docket ownership marker; refusing overwrite.",
+                        f"Managed checkout destination {target} exists without Docket ownership marker; remove it manually before replacing.",
                     )
                 backup = target.parent / f".docket-bak-{new_id()}"
                 os.replace(target, backup)
             os.replace(staging, target)
-            atomic_write_bytes(
-                owner_marker,
-                (json.dumps({"docket_managed": True, "name": target.name, "tree_sha": tree_sha}) + "\n").encode("utf-8"),
-                mode=0o600,
-            )
         else:
             try:
                 os.rename(staging, target)

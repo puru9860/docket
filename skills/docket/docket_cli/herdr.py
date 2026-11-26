@@ -231,20 +231,21 @@ def deliver_to_session(
             """
             INSERT OR IGNORE INTO deliveries (
                 delivery_id, event_id, session_id, generation, payload_blob_sha256,
-                method, status, attempt, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)
+                method, status, attempt, last_nudge_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?)
             """,
-            (new_delivery_id, event_id, session_id, generation, payload_sha, method, now, now),
+            (new_delivery_id, event_id, session_id, generation, payload_sha, method, now, now, now),
         )
         row = conn.execute(
             """
-            SELECT delivery_id, status, method FROM deliveries
+            SELECT delivery_id, status, method, attempt FROM deliveries
             WHERE event_id = ? AND session_id = ? AND generation = ?
             """,
             (event_id, session_id, generation),
         ).fetchone()
         assert row is not None
         delivery_id = str(row["delivery_id"])
+        claimed_attempt = 1 if ins_cur.rowcount > 0 else int(row["attempt"]) + 1
         if ins_cur.rowcount == 0:
             cur_st = str(row["status"])
             cur_method = str(row["method"] or "")
@@ -263,11 +264,11 @@ def deliver_to_session(
                 """
                 UPDATE deliveries
                 SET status = 'pending', method = ?, payload_blob_sha256 = ?,
-                    attempt = attempt + 1, last_nudge_at = ?, updated_at = ?
-                WHERE delivery_id = ?
+                    attempt = ?, last_nudge_at = ?, updated_at = ?
+                WHERE delivery_id = ? AND attempt = ?
                   AND (status = 'failed' OR (status = 'sent' AND method = 'stop_hook'))
                 """,
-                (method, payload_sha, now, now, delivery_id),
+                (method, payload_sha, claimed_attempt, now, now, delivery_id, int(row["attempt"])),
             )
             if claim_cur.rowcount == 0:
                 latest_row = conn.execute(
@@ -326,9 +327,9 @@ def deliver_to_session(
         conn.execute(
             """
             UPDATE deliveries SET status = ?, error_text = ?, updated_at = ?
-            WHERE delivery_id = ? AND status != 'picked_up'
+            WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
             """,
-            (final_status, error_text, utc_now(), delivery_id),
+            (final_status, error_text, utc_now(), delivery_id, claimed_attempt),
         )
         cur_row = conn.execute("SELECT status FROM deliveries WHERE delivery_id = ?", (delivery_id,)).fetchone()
         cur_status = str(cur_row["status"]) if cur_row is not None else final_status

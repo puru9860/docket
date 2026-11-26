@@ -1542,6 +1542,399 @@ class V2HardeningTests(unittest.TestCase):
         self.assertNotEqual(cli_2role_cross.returncode, 0)
         self.assertIn("CALLER_MISMATCH", cli_2role_cross.stdout + cli_2role_cross.stderr)
 
+    def test_round4_reaper_never_closes_planner_pane_and_refresh_error_isolation(self) -> None:
+        from docket_cli.conductor import Conductor
+        from docket_cli.herdr import HerdrClient
+        from docket_cli.wakes import register_session_hook
+
+        # 1. Warm 2-role run with planner pane NEVER reaps the planner pane on finish/cancel!
+        proj = self.root / "proj_r4_reap"
+        proj.mkdir()
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        st_dir = self.root / "st_r4_reap"
+        r = eng.create_run("planner", title="R4", goal="R4", role_mode="2-role")
+        rid = r["run_id"]
+        register_session_hook(st, role="planner", run_id=rid, pane_id="w1:pUSER", harness_session_ref="ref_user", state_dir=st_dir)
+        eng.add_milestone("planner", rid, code="M1", title="M1")
+        eng.draft_contract("planner", rid, "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", rid, "M1", user_instruction="Go")
+        eng.submit_round("builder", rid, "M1", summary="Done")
+        eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="OK", probe_note="OK")
+        eng.finish_run("planner", rid)
+
+        closed_panes: list[str] = []
+
+        def reap_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["pane", "close"]:
+                closed_panes.append(args[2])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
+
+        cond_reap = Conductor(st, HerdrClient(proj, runner=reap_runner), state_dir=st_dir)
+        cond_reap.step(after_event_id=0, auto_launch=True)
+        self.assertNotIn("w1:pUSER", closed_panes)
+
+        # 2. Failing dependent baseline capture on Run A does NOT halt Conductor for Run B / spawn + backs off!
+        proj_git = self.root / "proj_r4_iso"
+        _init_git_repo(proj_git)
+        st_iso = DocketStore(proj_git)
+        st_iso.init_db()
+        eng_iso = DocketEngine(st_iso)
+        rg = eng_iso.create_run("planner", title="Iso", goal="Iso", repo_root=str(proj_git))
+        eng_iso.add_milestone("planner", rg["run_id"], code="M1", title="M1")
+        eng_iso.add_milestone("planner", rg["run_id"], code="M2", title="M2", depends_on=["M1"])
+        eng_iso.draft_contract("planner", rg["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng_iso.draft_contract("planner", rg["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng_iso.freeze_contract("planner", rg["run_id"], "M1", user_instruction="Go1")
+        eng_iso.freeze_contract("planner", rg["run_id"], "M2", user_instruction="Go2")
+        eng_iso.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True)
+        sha1 = eng_iso.get_round_evidence(rg["run_id"], "M1")["evidence_sha256"]
+        eng_iso.decide_round("reviewer", rg["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
+        # Simulate missing baseline on ready M2 while unrelated spawn exists:
+        with st_iso.write_tx() as conn:
+            conn.execute("UPDATE milestones SET baseline_tree = NULL WHERE milestone_id = ?", (f"{rg['run_id']}:M2",))
+        sb_ok = CollabEngine(st_iso).create_spawn_batch("planner", workers=[{"worker_name": "okw", "harness": "codex", "brief": "Still runs"}])
+
+        # 3. Always-failing agent start is bounded by max_nudge_attempts (does not spin infinitely on fallback)!
+        start_calls: list[str] = []
+        split_panes = ["w:p1", "w:p2", "w:p3", "w:p4"]
+
+        def bounded_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:p0"}, {"pane_id": "w:p1"}, {"pane_id": "w:p2"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                pid = split_panes.pop(0) if split_panes else "w:p9"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": pid}}}), "")
+            if args[:2] == ["agent", "get"]:
+                if args[2].startswith("okw") or args[2] == "w:p1":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:p1"}}}), "")
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            if args[:2] == ["agent", "start"]:
+                start_calls.append(args[2])
+                if args[2].startswith("badw"):
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "missing_bin", "message": "missing"}}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        from docket_cli import engine as engine_mod
+        cond_iso = Conductor(st_iso, HerdrClient(proj_git, runner=bounded_runner), nudge_backoff_s=0.0, max_nudge_attempts=3, config_dir=self.root / "cfg_r4", state_dir=self.root / "st_r4")
+        with mock.patch.object(engine_mod, "capture_tree", side_effect=StorageError("GIT_CAPTURE_FAILED", "perm denied")):
+            res_iso = cond_iso.step(after_event_id=0, auto_launch=True)
+        self.assertTrue(any(b.get("code") == "GIT_CAPTURE_FAILED" for b in res_iso["blocked"]))
+        self.assertTrue(any(d["agent_name"] == "okw" for d in res_iso["deliveries"]))
+
+        with st_iso.read_tx() as conn:
+            cur_bad = int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0])
+        CollabEngine(st_iso).create_spawn_batch("planner", workers=[{"worker_name": "badw", "harness": "codex", "brief": "Broken"}])
+        start_calls.clear()
+        cursor_c = cur_bad
+        for _ in range(5):
+            st_step = cond_iso.step(after_event_id=cursor_c, auto_launch=True)
+            cursor_c = st_step["cursor"]
+        # Initial launch (attempt=1) + fallback nudges (attempt=2, 3) => 3 total start attempts max!
+        self.assertEqual(sum(1 for s in start_calls if s.startswith("badw")), 3)
+        _ = sb_ok
+
+    def test_round4_checkout_ownership_cleanup_excludes_and_atomic_sync(self) -> None:
+        from docket_cli.common import CHECKOUT_OWNER_FILE
+        from docket_cli.evidence import capture_tree, export_checkout, inspect_repo
+        from docket_cli.usage import sync_skill
+
+        # 1. Global core.excludesFile via [include] works, AND repo-local core.excludesFile wins!
+        home_inc = self.root / "home_inc"
+        home_inc.mkdir()
+        (home_inc / ".global_ign").write_text("only-global.txt\nsecret.env\n", encoding="utf-8")
+        (home_inc / ".gitconfig_inc").write_text(f"[core]\n\texcludesFile = {home_inc / '.global_ign'}\n", encoding="utf-8")
+        (home_inc / ".gitconfig").write_text(f"[include]\n\tpath = {home_inc / '.gitconfig_inc'}\n", encoding="utf-8")
+
+        proj = self.root / "proj_r4_git"
+        _init_git_repo(proj)
+        repo_ign = self.root / "repo_local_ign"
+        repo_ign.write_text("local-only.txt\n", encoding="utf-8")
+        subprocess.run(["git", "config", "core.excludesFile", str(repo_ign)], cwd=str(proj), check=True)
+        (proj / "keep.py").write_text("x = 1\n", encoding="utf-8")
+        (proj / "local-only.txt").write_text("ignored locally\n", encoding="utf-8")
+
+        st = DocketStore(proj)
+        st.init_db()
+        with mock.patch.dict(os.environ, {"HOME": str(home_inc)}):
+            cap_local = capture_tree(st, proj)
+        rinfo = inspect_repo(proj)
+        exp_local = self.root / "exp_local"
+        export_checkout(st, rinfo, cap_local["tree_sha"], exp_local)
+        self.assertFalse((exp_local / "local-only.txt").exists())
+
+        # Without repo-local override, [include] global excludesFile hides secret.env!
+        subprocess.run(["git", "config", "--unset", "core.excludesFile"], cwd=str(proj), check=True)
+        (proj / "secret.env").write_text("KEY=abc\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home_inc)}):
+            cap_inc = capture_tree(st, proj)
+        exp_inc = self.root / "exp_inc"
+        export_checkout(st, rinfo, cap_inc["tree_sha"], exp_inc)
+        self.assertFalse((exp_inc / "secret.env").exists())
+
+        # 2. Managed checkout in-dir owner marker + explicit checkout preservation across cancel_run!
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="Chk", goal="Chk", repo_root=str(proj))
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+        eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
+        def_exp = eng.export_milestone_checkout(r["run_id"], "M1", which="baseline")
+        def_path = Path(def_exp["checkout_path"])
+        self.assertTrue((def_path / CHECKOUT_OWNER_FILE).is_file())
+
+        # Move default dir aside and recreate plain dir at original path -> re-export MUST refuse!
+        moved_aside = def_path.parent / "moved_aside"
+        def_path.rename(moved_aside)
+        def_path.mkdir()
+        (def_path / "user_keep.txt").write_text("important\n", encoding="utf-8")
+        with self.assertRaises(ValidationError) as ctx_unowned:
+            eng.export_milestone_checkout(r["run_id"], "M1", which="baseline")
+        self.assertEqual(ctx_unowned.exception.code, "DEST_ALREADY_EXISTS")
+        self.assertTrue((def_path / "user_keep.txt").exists())
+
+        # Explicit user checkout placed under checkouts/<run_id>/survives cancel_run; owned moved_aside? Put explicit inside checkouts/<run_id>/custom!
+        custom_chk = st.data_root / "checkouts" / r["run_id"] / "custom-keep"
+        eng.export_milestone_checkout(r["run_id"], "M1", which="candidate", dest_dir=custom_chk)
+        (custom_chk / "note.txt").write_text("keep after cancel", encoding="utf-8")
+        eng.cancel_run("planner", r["run_id"], reason="Done", user_instruction="Cancel")
+        self.assertTrue((custom_chk / "note.txt").exists())
+
+        # 3. sync_skill rejects symlinked subdirectory AND file-vs-dir conflict BEFORE touching target!
+        dst_sym = self.root / "skill_sym"
+        dst_sym.mkdir()
+        (dst_sym / "SKILL.md").write_text("old", encoding="utf-8")
+        outside = self.root / "outside_bin"
+        outside.mkdir()
+        (outside / "docket").write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+        (dst_sym / "bin").symlink_to(outside)
+        with self.assertRaises(ValidationError) as ctx_sym:
+            sync_skill(SKILL_DIR, dst_sym, apply=True)
+        self.assertEqual(ctx_sym.exception.code, "INVALID_SYNC_TARGET")
+        self.assertEqual((outside / "docket").read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+        dst_conf = self.root / "skill_conf"
+        sync_skill(SKILL_DIR, dst_conf, apply=True)
+        # Turn target hooks/wake.sh into a directory (type conflict!) and check existing SKILL.md stays intact.
+        (dst_conf / "hooks" / "wake.sh").unlink()
+        (dst_conf / "hooks" / "wake.sh").mkdir()
+        (dst_conf / "SKILL.md").write_text("ORIGINAL_SKILL_MD", encoding="utf-8")
+        (dst_conf / "USER_LOCAL.txt").write_text("extra", encoding="utf-8")
+        with self.assertRaises(ValidationError) as ctx_conf:
+            sync_skill(SKILL_DIR, dst_conf, apply=True)
+        self.assertEqual(ctx_conf.exception.code, "INVALID_SYNC_TARGET")
+        self.assertEqual((dst_conf / "SKILL.md").read_text(encoding="utf-8"), "ORIGINAL_SKILL_MD")
+        self.assertEqual((dst_conf / "USER_LOCAL.txt").read_text(encoding="utf-8"), "extra")
+
+    def test_round4_freeze_replay_same_round_cap_waiver_migration_and_scope(self) -> None:
+        from docket_cli.conductor import Conductor
+        from docket_cli.feedback import model_scorecards
+        from docket_cli.herdr import HerdrClient
+        from docket_cli.wakes import register_session_hook, watch_for_wake
+
+        # 1. Real freeze race (M1 submitted at preflight, approved before freeze op(), capture fails -> exact freeze replay heals!)
+        proj = self.root / "proj_r4_eng"
+        _init_git_repo(proj)
+        st = DocketStore(proj)
+        st.init_db()
+        st_fb = self.root / "st_r4_eng"
+        eng = DocketEngine(st, feedback_state_dir=st_fb)
+        r = eng.create_run("planner", title="Race", goal="Race", repo_root=str(proj))
+        rid = r["run_id"]
+        eng.add_milestone("planner", rid, code="M1", title="M1")
+        eng.add_milestone("planner", rid, code="M2", title="M2", depends_on=["M1"], max_correction_rounds=1)
+        eng.draft_contract("planner", rid, "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.draft_contract("planner", rid, "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", rid, "M1", user_instruction="Go1")
+        eng.submit_round("builder", rid, "M1", summary="Sub1", capture_git=True)
+        sha1 = eng.get_round_evidence(rid, "M1")["evidence_sha256"]
+
+        from docket_cli import engine as engine_mod
+        orig_run_idempotent = st.run_idempotent_ex
+        race_req = "req_r4_real_freeze_race"
+
+        def approve_before_op(req_id, command, caller, payload, fn):
+            if command == "contract.freeze" and req_id == race_req:
+                eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
+            return orig_run_idempotent(req_id, command, caller, payload, fn)
+
+        with mock.patch.object(st, "run_idempotent_ex", side_effect=approve_before_op):
+            with mock.patch.object(engine_mod, "capture_tree", side_effect=StorageError("GIT_CAPTURE_FAILED", "transient")):
+                with self.assertRaises(StorageError):
+                    eng.freeze_contract("planner", rid, "M2", user_instruction="Go2", request_id=race_req)
+
+        with st.read_tx() as conn:
+            m2_pre = conn.execute("SELECT status, baseline_tree FROM milestones WHERE milestone_id = ?", (f"{rid}:M2",)).fetchone()
+            self.assertEqual(m2_pre["status"], "building")
+            self.assertIsNone(m2_pre["baseline_tree"])
+
+        frz_ok = eng.freeze_contract("planner", rid, "M2", user_instruction="Go2", request_id=race_req)
+        self.assertTrue(frz_ok["ready_to_build"])
+        self.assertTrue(frz_ok["baseline_tree"])
+
+        # 2. Same-round holding request_changes + dispute not_covered does NOT double-count cap!
+        lim = eng.add_limitation("planner", statement="Q", paths=["src.py"], rationale="R", user_instruction="U")
+        (proj / "src.py").write_text("v = 2\n", encoding="utf-8")
+        eng.submit_round("builder", rid, "M2", summary="M2 R1", capture_git=True)
+        sha_m2 = eng.get_round_evidence(rid, "M2")["evidence_sha256"]
+        dec_h = eng.decide_round(
+            "reviewer", rid, "M2", verdict="holding_for_user", summary="Hold + defect", evidence_sha256=sha_m2,
+            findings=[
+                {"code": "H1", "bucket": "holding_question", "title": "Confirm", "observation": "Confirm"},
+                {"code": "D1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken", "paths": ["src.py"]},
+            ],
+        )
+        ans_h = eng.answer_question("planner", rid, dec_h["question_codes"][0], choice="request_changes", user_instruction="Fix")
+        self.assertEqual(ans_h["milestone_status"], "changes_requested")
+        self.assertEqual(ans_h["correction_rounds"], 1)
+        dsp_same = eng.dispute_finding("planner", rid, "M2", "D1", limitation_id=lim["limitation_id"], note="Lim?")
+        ans_nc = eng.answer_question("planner", rid, dsp_same["question_code"], choice="not_covered", user_instruction="No, fix")
+        self.assertEqual(ans_nc["milestone_status"], "changes_requested")
+        self.assertEqual(ans_nc["correction_rounds"], 1)
+
+        # Legacy answered NULL-round request_changes holding question does NOT block round 2 approve!
+        with st.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO questions (
+                    question_id, run_id, milestone_id, round_id, code, kind,
+                    prompt, options_json, status, answer_choice, answered_by, answered_at, created_at
+                ) VALUES ('q_legacy_null', ?, ?, NULL, 'Q99', 'holding_question', 'Old', '["approve","request_changes"]', 'answered', 'request_changes', 'planner', ?, ?)
+                """,
+                (rid, f"{rid}:M2", utc_now(), utc_now()),
+            )
+        (proj / "src.py").write_text("v = 3\n", encoding="utf-8")
+        eng.submit_round("builder", rid, "M2", summary="M2 R2", capture_git=True)
+        sha_m2_r2 = eng.get_round_evidence(rid, "M2", round_number=2)["evidence_sha256"]
+        dec_h2 = eng.decide_round(
+            "reviewer", rid, "M2", verdict="holding_for_user", summary="Re-hold", evidence_sha256=sha_m2_r2,
+            findings=[{"code": "H2", "bucket": "holding_question", "title": "OK now?", "observation": "OK?"}],
+        )
+        ans_app = eng.answer_question("planner", rid, dec_h2["question_codes"][0], choice="approve", user_instruction="Ship")
+        self.assertEqual(ans_app["milestone_status"], "approved")
+
+        # 3. Waiver accept_as_is does NOT double-count model_gap_defects in scorecard!
+        eng.add_milestone("planner", rid, code="M3", title="M3", max_correction_rounds=0)
+        eng.draft_contract("planner", rid, "M3", summary="S3", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", rid, "M3", user_instruction="Go3")
+        (proj / "m3.py").write_text("x=1\n", encoding="utf-8")
+        eng.submit_round("builder", rid, "M3", summary="M3 R1", capture_git=True)
+        sha_m3 = eng.get_round_evidence(rid, "M3")["evidence_sha256"]
+        dec_m3 = eng.decide_round(
+            "reviewer", rid, "M3", verdict="changes_requested", summary="Bug", probe_note="P", evidence_sha256=sha_m3,
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken"}],
+        )
+        before_defects = sum(v["model_gap_defects"] for v in model_scorecards(state_dir=st_fb).values())
+        eng.answer_question("planner", rid, dec_m3["question_codes"][0], choice="accept_as_is", note="Waive", user_instruction="Ship")
+        after_defects = sum(v["model_gap_defects"] for v in model_scorecards(state_dir=st_fb).values())
+        self.assertEqual(after_defects, before_defects)
+
+        # 4. Launch HERDR_TIMEOUT -> Stop watch -> next Conductor step still delivers FULL task prompt!
+        with st.read_tx() as conn:
+            m2_b = conn.execute("SELECT session_id FROM sessions WHERE milestone_id = ? AND role = 'builder'", (f"{rid}:M2",)).fetchone()["session_id"]
+            ev_r1 = conn.execute("SELECT event_id FROM events WHERE milestone_id = ? AND event_type = 'round.submitted' ORDER BY event_id ASC LIMIT 1", (f"{rid}:M2",)).fetchone()["event_id"]
+            m2_r = conn.execute("SELECT session_id FROM sessions WHERE milestone_id = ? AND role = 'reviewer'", (f"{rid}:M2",)).fetchone()["session_id"]
+            # Also verify historical round-1 round.submitted is NOT actionable in round 2!
+            from docket_cli.wakes import event_is_actionable
+            ev1_row = dict(conn.execute("SELECT * FROM events WHERE event_id = ?", (ev_r1,)).fetchone())
+            m2_r_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (m2_r,)).fetchone()
+            self.assertFalse(event_is_actionable(conn, ev1_row, m2_r_row))
+            _ = m2_b
+
+        proj_lt = self.root / "proj_lt"
+        proj_lt.mkdir()
+        st_lt = DocketStore(proj_lt)
+        st_lt.init_db()
+        eng_lt = DocketEngine(st_lt)
+        rlt = eng_lt.create_run("planner", title="LT", goal="LT", planner_harness="codex")
+        eng_lt.add_milestone("planner", rlt["run_id"], code="M1", title="M1")
+        eng_lt.draft_contract("planner", rlt["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng_lt.freeze_contract("planner", rlt["run_id"], "M1", user_instruction="Go")
+        with st_lt.read_tx() as conn:
+            lt_b = conn.execute("SELECT session_id FROM sessions WHERE milestone_id = ? AND role = 'builder'", (f"{rlt['run_id']}:M1",)).fetchone()["session_id"]
+
+        lt_prompts: list[str] = []
+        lt_start = {"n": 0}
+
+        def lt_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:p1"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:p1"}}}), "")
+            if args[:2] == ["agent", "start"]:
+                lt_start["n"] += 1
+                raise subprocess.TimeoutExpired(argv, 40)
+            if args[:2] == ["agent", "get"]:
+                if lt_start["n"] > 0:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:p1"}}}), "")
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            if args[:2] == ["agent", "prompt"]:
+                lt_prompts.append(args[3])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_lt = Conductor(st_lt, HerdrClient(proj_lt, runner=lt_runner), nudge_backoff_s=0.0, config_dir=self.root / "cfg_lt", state_dir=self.root / "st_lt")
+        s_lt1 = cond_lt.step(after_event_id=0, auto_launch=True)
+        self.assertEqual(len(s_lt1["blocked"]), 1)
+        # Real Stop hook runs without touching SQL:
+        w_code, _ = watch_for_wake(st_lt, session_id=lt_b, after_event_id=0, timeout=0.05)
+        self.assertEqual(w_code, 3)
+        # Next Conductor step delivers FULL prompt (NOT blocked by launch HERDR_TIMEOUT)!
+        cond_lt.step(after_event_id=s_lt1["cursor"], auto_launch=True)
+        self.assertTrue(any("# Builder Task: M1" in p for p in lt_prompts))
+
+        # 5. CLI scope fixes: planner registered with --milestone M1 CAN freeze M2; builder CANNOT ack-pickup/register other sessions!
+        p_ms1 = register_session_hook(st_lt, role="planner", run_id=rlt["run_id"], milestone_ref="M1", state_dir=self.root / "st_lt")
+        eng_lt.add_milestone("planner", rlt["run_id"], code="M2", title="M2")
+        eng_lt.draft_contract("planner", rlt["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        cli_ok_m2 = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_lt), "plan", "freeze", "--run-id", rlt["run_id"], "--milestone", "M2", "--user-instruction", "Go2"],
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}, "DOCKET_SESSION_ID": p_ms1["session_id"], "PYTHONPYCACHEPREFIX": str(self.root / "pyc")},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cli_ok_m2.returncode, 0, cli_ok_m2.stderr)
+
+        cli_bad_reg = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_lt), "session", "register", "--session-id", p_ms1["session_id"], "--harness-session-ref", "hijack"],
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}, "DOCKET_SESSION_ID": lt_b, "PYTHONPYCACHEPREFIX": str(self.root / "pyc")},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(cli_bad_reg.returncode, 0)
+        self.assertIn("SCOPE_MISMATCH", cli_bad_reg.stdout + cli_bad_reg.stderr)
+
+        # 6. init_db on schema-2 store rebuilds findings table to allow 'waived'!
+        import sqlite3
+        proj_init2 = self.root / "proj_init2"
+        proj_init2.mkdir()
+        st_i2 = DocketStore(proj_init2)
+        st_i2.init_db()
+        rc_i2 = sqlite3.connect(str(st_i2.db_path))
+        rc_i2.execute("PRAGMA foreign_keys = OFF")
+        rc_i2.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'")
+        rc_i2.execute("DROP TABLE findings")
+        rc_i2.execute("CREATE TABLE findings (finding_id TEXT PRIMARY KEY, round_id TEXT NOT NULL, milestone_id TEXT NOT NULL, code TEXT NOT NULL, bucket TEXT NOT NULL, criterion_id TEXT, title TEXT NOT NULL, observation TEXT NOT NULL, paths_json TEXT NOT NULL DEFAULT '[]', baseline_reproduced INTEGER NOT NULL DEFAULT 0, limitation_id TEXT, status TEXT NOT NULL CHECK (status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'queued')), resolution_note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        rc_i2.commit()
+        rc_i2.close()
+        st_i2_new = DocketStore(proj_init2)
+        info_i2 = st_i2_new.init_db()
+        self.assertEqual(info_i2["schema_version"], 3)
+        with st_i2_new.read_tx() as conn:
+            ddl_i2 = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'").fetchone()["sql"]
+        self.assertIn("'waived'", ddl_i2)
+
 
 if __name__ == "__main__":
     unittest.main()

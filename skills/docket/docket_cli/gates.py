@@ -17,8 +17,24 @@ from .storage import DocketStore
 _IMPORT_ERROR_MARKERS: tuple[str, ...] = ("ImportError", "ModuleNotFoundError")
 
 
+_STRIP_GIT_GATE_ENV: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+
 def _isolated_cmd_env(cwd: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("DOCKET_") and k not in _STRIP_GIT_GATE_ENV
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("PIP_CACHE_DIR", str(cwd / ".docket-tmp-pip-cache"))
     env["npm_config_cache"] = str(cwd / ".docket-tmp-npm-cache")

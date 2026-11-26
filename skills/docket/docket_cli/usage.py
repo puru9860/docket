@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -551,13 +553,83 @@ def record_usage_feedback(
     )
 
 
+def _atomic_exchange_dirs(staging: Path, dst: Path) -> bool:
+    """Atomically swap staging and dst via Linux renameat2(RENAME_EXCHANGE); return True if swapped."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "renameat2", None)
+        if fn is None:
+            return False
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = int(fn(-100, os.fsencode(staging), -100, os.fsencode(dst), 2))
+        if rc == 0:
+            return True
+        err = ctypes.get_errno()
+        if err in {errno.ENOSYS, errno.EINVAL, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}:
+            return False
+        raise OSError(err, os.strerror(err), str(staging), None, str(dst))
+    except AttributeError:
+        return False
+
+
+def _validate_sync_target_layout(dst: Path, files: list[str]) -> list[str]:
+    """Validate dst has no nested symlinks or type conflicts and list safe target-only files."""
+    src_rel_set = set(files)
+    for rel_str in files:
+        parts = Path(rel_str).parts
+        cur = dst
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            is_leaf = idx == len(parts) - 1
+            if cur.is_symlink():
+                raise ValidationError(
+                    "INVALID_SYNC_TARGET",
+                    f"Sync target contains symlink at {cur.relative_to(dst).as_posix()}; refusing write through symlink.",
+                )
+            if is_leaf:
+                if cur.is_dir():
+                    raise ValidationError(
+                        "INVALID_SYNC_TARGET",
+                        f"Sync target has a directory where source expects file {rel_str}.",
+                    )
+            elif cur.exists() and not cur.is_dir():
+                raise ValidationError(
+                    "INVALID_SYNC_TARGET",
+                    f"Sync target has non-directory component {cur.relative_to(dst).as_posix()}.",
+                )
+
+    preserved: list[str] = []
+    for root_dir, dirnames, filenames in os.walk(dst, followlinks=False):
+        root_path = Path(root_dir)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname in {"__pycache__", ".ruff_cache"}:
+                continue
+            dp = root_path / dname
+            if dp.is_symlink():
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.endswith(".pyc"):
+                continue
+            fp = root_path / fname
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel_posix = fp.relative_to(dst).as_posix()
+            if rel_posix not in src_rel_set:
+                preserved.append(rel_posix)
+    return sorted(preserved)
+
+
 def sync_skill(
     source_skill_dir: Path | str,
     target_dir: Path | str,
     *,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Dry-run or apply non-destructive atomic skill overlay excluding __pycache__ and *.pyc."""
+    """Dry-run or apply whole-tree atomic skill replacement excluding __pycache__ and *.pyc while preserving target-only files."""
     raw_target = Path(target_dir)
     if raw_target.is_symlink():
         raise ValidationError("INVALID_SYNC_TARGET", f"Sync target {raw_target} cannot be a symlink.")
@@ -583,29 +655,32 @@ def sync_skill(
         if item.is_file():
             files.append(str(item.relative_to(src)))
 
-    src_rel_set = set(files)
-    preserved: list[str] = []
-    if dst.exists():
-        for item in sorted(dst.rglob("*")):
-            if "__pycache__" in item.parts or item.suffix == ".pyc" or ".ruff_cache" in item.parts:
-                continue
-            if item.is_file():
-                rel_posix = item.relative_to(dst).as_posix()
-                if rel_posix not in src_rel_set:
-                    preserved.append(rel_posix)
+    preserved = _validate_sync_target_layout(dst, files) if dst.exists() else []
 
     if apply:
         dst.parent.mkdir(parents=True, exist_ok=True)
         staging = dst.parent / f".docket-sync-{new_id()}"
+        backup: Path | None = None
         try:
             shutil.copytree(
                 src,
                 staging,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".ruff_cache"),
             )
+            for rel_posix in preserved:
+                src_extra = dst / rel_posix
+                dst_extra = staging / rel_posix
+                dst_extra.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_extra, dst_extra)
+                os.chmod(dst_extra, src_extra.stat().st_mode & 0o777)
+
             bin_dst = staging / "bin" / "docket"
             if bin_dst.is_file():
                 os.chmod(bin_dst, 0o755)
+            hooks_dir = staging / "hooks"
+            if hooks_dir.is_dir():
+                for sh_file in hooks_dir.glob("*.sh"):
+                    os.chmod(sh_file, 0o755)
             smoke = subprocess.run(
                 [str(bin_dst), "version", "--json"],
                 cwd=str(staging),
@@ -620,38 +695,21 @@ def sync_skill(
                 )
             if not dst.exists():
                 os.rename(staging, dst)
-                _fsync_dir(dst.parent)
-            else:
-                touched_dirs: set[Path] = set()
-                for rel_str in files:
-                    src_file = staging / rel_str
-                    dst_file = dst / rel_str
-                    dst_file.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_file = dst_file.parent / f".docket-sync-tmp-{new_id()}"
-                    is_exec = rel_str == "bin/docket" or (
-                        rel_str.startswith("hooks/") and rel_str.endswith(".sh")
-                    )
-                    mode = 0o755 if is_exec else (src_file.stat().st_mode & 0o777)
-                    data = src_file.read_bytes()
-                    fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-                    try:
-                        view = memoryview(data)
-                        written = 0
-                        while written < len(view):
-                            written += os.write(fd, view[written:])
-                        os.fsync(fd)
-                        os.fchmod(fd, mode)
-                    except BaseException:
-                        os.close(fd)
-                        tmp_file.unlink(missing_ok=True)
-                        raise
-                    else:
-                        os.close(fd)
-                    os.replace(tmp_file, dst_file)
-                    touched_dirs.add(dst_file.parent)
-                for d in sorted(touched_dirs):
-                    _fsync_dir(d)
+            elif not _atomic_exchange_dirs(staging, dst):
+                backup = dst.parent / f".docket-sync-bak-{new_id()}"
+                os.replace(dst, backup)
+                os.replace(staging, dst)
+            _fsync_dir(dst.parent)
+        except BaseException:
+            if backup is not None and backup.exists() and not dst.exists():
+                try:
+                    os.replace(backup, dst)
+                except OSError:
+                    pass
+            raise
         finally:
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
             shutil.rmtree(staging, ignore_errors=True)
 
     return {

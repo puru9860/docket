@@ -74,6 +74,17 @@ class Conductor:
         self.state_dir = Path(state_dir).resolve() if state_dir is not None else None
         self.nudge_backoff_s = max(0.0, float(nudge_backoff_s))
         self.max_nudge_attempts = max(1, int(max_nudge_attempts))
+        self._baseline_retry_after: dict[str, float] = {}
+
+    def _pane_is_live(self, pane_id: str) -> bool:
+        try:
+            pane_res = self.herdr._call("pane", "list")
+            if isinstance(pane_res, dict) and isinstance(pane_res.get("panes"), list):
+                live_panes = {str(p.get("pane_id") or "").strip() for p in pane_res["panes"]}
+                return pane_id in live_panes
+        except HerdrError:
+            pass
+        return True
 
     def _find_or_create_anchor_pane(self) -> str:
         label = "docket-" + sha256_bytes(str(self.store.project_root).encode("utf-8"))[:10]
@@ -608,20 +619,21 @@ class Conductor:
 
     def _record_pending_delivery(
         self, ev: dict[str, Any], ses: sqlite3.Row, error_text: str
-    ) -> None:
+    ) -> str:
         payload_text = self._build_event_prompt(ev, ses)
         payload_sha = self.store.put_blob(payload_text)
         now = utc_now()
+        new_dlv_id = new_id("dlv")
         with self.store.write_tx() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO deliveries (
                     delivery_id, event_id, session_id, generation, payload_blob_sha256,
-                    method, status, attempt, error_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'herdr_prompt', 'pending', 1, ?, ?, ?)
+                    method, status, attempt, error_text, last_nudge_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'launch_pending', 'pending', 1, ?, ?, ?, ?)
                 """,
                 (
-                    new_id("dlv"),
+                    new_dlv_id,
                     int(ev["event_id"]),
                     str(ses["session_id"]),
                     int(ses["generation"]),
@@ -629,8 +641,14 @@ class Conductor:
                     error_text,
                     now,
                     now,
+                    now,
                 ),
             )
+            row = conn.execute(
+                "SELECT delivery_id FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = ?",
+                (int(ev["event_id"]), str(ses["session_id"]), int(ses["generation"])),
+            ).fetchone()
+            return str(row["delivery_id"]) if row is not None else new_dlv_id
 
     def _reap_retired_worker_panes(self) -> None:
         with self.store.read_tx() as conn:
@@ -645,35 +663,60 @@ class Conductor:
                       WHERE pane_id IS NOT NULL AND pane_id != ''
                         AND status IN ('pending', 'active', 'idle')
                   )
+                  AND pane_id NOT IN (
+                      SELECT pane_id FROM sessions
+                      WHERE role = 'planner'
+                        AND pane_id IS NOT NULL AND pane_id != ''
+                  )
                 """
             ).fetchall()
         for r in retired_rows:
             pid = str(r["pane_id"] or "").strip()
             if not pid:
                 continue
+            clear_pane = False
             try:
                 self.herdr.close_pane(pid)
-            except HerdrError:
-                pass
-            with self.store.write_tx() as conn:
-                conn.execute(
-                    """
-                    UPDATE sessions SET pane_id = NULL, updated_at = ?
-                    WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
-                    """,
-                    (utc_now(), pid),
-                )
+                clear_pane = True
+            except HerdrError as exc:
+                if exc.code in {"pane_not_found", "not_found"}:
+                    clear_pane = True
+            if clear_pane:
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE sessions SET pane_id = NULL, updated_at = ?
+                        WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                        """,
+                        (utc_now(), pid),
+                    )
 
     def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
         """Auto-launch missing panes (when configured), deliver events, and nudge idle panes."""
         self._reap_retired_worker_panes()
-        DocketEngine(self.store).refresh_ready_dependent_baselines_for_active_runs()
-        events = self.store.read_events(after_event_id=after_event_id, limit=200)
-        cursor = int(after_event_id)
         launched_out: list[dict[str, Any]] = []
         blocked_out: list[dict[str, Any]] = []
         deliveries_out: list[dict[str, Any]] = []
         freshly_delivered_ids: set[str] = set()
+
+        now_mono = time.monotonic()
+        skip_runs = {rid for rid, until in self._baseline_retry_after.items() if now_mono < until}
+        ref_res = DocketEngine(self.store).refresh_ready_dependent_baselines_for_active_runs(skip_run_ids=skip_runs)
+        for rid in ref_res["healed_runs"]:
+            self._baseline_retry_after.pop(rid, None)
+        for b_err in ref_res["errors"]:
+            self._baseline_retry_after[b_err["run_id"]] = now_mono + max(self.nudge_backoff_s, 1.0)
+            blocked_out.append(
+                {
+                    "run_id": b_err["run_id"],
+                    "ready": False,
+                    "code": b_err["code"],
+                    "error": b_err["error"],
+                }
+            )
+
+        events = self.store.read_events(after_event_id=after_event_id, limit=200)
+        cursor = int(after_event_id)
 
         for ev in events:
             cursor = max(cursor, int(ev["event_id"]))
@@ -685,6 +728,9 @@ class Conductor:
                 ses_id = str(ses["session_id"])
                 ses_gen = int(ses["generation"])
                 has_pane = bool(str(ses["pane_id"] or "").strip())
+                if has_pane and auto_launch and str(ses["harness"] or "").strip() and ses["status"] == "active":
+                    if not self._pane_is_live(str(ses["pane_id"]).strip()):
+                        has_pane = False
                 needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
                     str(ses["harness"] or "").strip()
                 )
@@ -693,7 +739,8 @@ class Conductor:
                         launch_res = self.ensure_session_pane(ses)
                     except HerdrError as exc:
                         err_msg = f"[{exc.code}] {exc.message}"
-                        self._record_pending_delivery(ev, ses, err_msg)
+                        pend_id = self._record_pending_delivery(ev, ses, err_msg)
+                        freshly_delivered_ids.add(pend_id)
                         blocked_out.append(
                             {
                                 "session_id": ses_id,
@@ -706,9 +753,10 @@ class Conductor:
                         )
                         continue
                     if not launch_res.get("ready", True):
-                        self._record_pending_delivery(
+                        pend_id = self._record_pending_delivery(
                             ev, ses, str(launch_res.get("error") or "agent not ready")
                         )
+                        freshly_delivered_ids.add(pend_id)
                         blocked_out.append(launch_res)
                         continue
                     if not has_pane:
@@ -749,7 +797,7 @@ class Conductor:
             stale_rows = conn.execute(
                 """
                 SELECT d.delivery_id, d.event_id, d.payload_blob_sha256, d.attempt, d.method,
-                       d.error_text, d.last_nudge_at, d.updated_at, d.session_id,
+                       d.status AS dlv_status, d.error_text, d.last_nudge_at, d.updated_at, d.session_id,
                        e.workflow_kind, e.workflow_id, e.milestone_id, e.event_type,
                        e.target_role, e.payload_json,
                        s.agent_name, s.herdr_name, s.pane_id, s.role, s.generation,
@@ -762,7 +810,9 @@ class Conductor:
                   AND d.attempt < ?
                   AND s.status IN ('pending', 'active', 'idle')
                   AND NOT (
-                      d.status = 'sent' AND (
+                      d.method IN ('herdr_prompt', 'herdr_fallback')
+                      AND d.status = 'sent'
+                      AND (
                           COALESCE(d.error_text, '') LIKE '[timeout]%'
                           OR COALESCE(d.error_text, '') LIKE '[agent_prompt_stalled]%'
                           OR COALESCE(d.error_text, '') LIKE '[HERDR_TIMEOUT]%'
@@ -780,7 +830,12 @@ class Conductor:
             if dlv_id in freshly_delivered_ids:
                 continue
             last_ref = _parse_iso_ts(row["last_nudge_at"]) or _parse_iso_ts(row["updated_at"])
-            if self.nudge_backoff_s > 0 and last_ref is not None and (now_ts - last_ref) < self.nudge_backoff_s:
+            min_wait = (
+                max(self.nudge_backoff_s, 30.0)
+                if (row["dlv_status"] == "pending" and str(row["method"] or "") in {"herdr_prompt", "herdr_fallback"})
+                else self.nudge_backoff_s
+            )
+            if min_wait > 0 and last_ref is not None and (now_ts - last_ref) < min_wait:
                 continue
             ev_obj = {
                 "event_id": int(row["event_id"]),
@@ -800,54 +855,29 @@ class Conductor:
             if ses_full is None:
                 continue
 
-            pane_id = str(ses_full["pane_id"] or "").strip()
-            if not pane_id:
-                if not auto_launch or not str(ses_full["harness"] or "").strip():
-                    continue
-                try:
-                    l_res = self.ensure_session_pane(ses_full)
-                except HerdrError:
-                    continue
-                if not l_res.get("ready", True):
-                    continue
-                pane_id = str(l_res.get("pane_id") or "").strip()
-                if not pane_id:
-                    continue
-
             agent_name = str(ses_full["agent_name"])
             herdr_name = _session_herdr_name(ses_full)
+            pane_id = str(ses_full["pane_id"] or "").strip()
             active_target = herdr_name
             info: dict[str, Any] = {}
-            for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
-                try:
-                    cand_info = self.herdr.get_agent(cand)
-                except HerdrError:
-                    continue
-                if cand_info:
-                    cand_pane = _agent_field(cand_info, "pane_id")
-                    if pane_id and cand == herdr_name and cand_pane and cand_pane != pane_id:
+            if pane_id:
+                for cand in ([herdr_name, pane_id] if pane_id != herdr_name else [herdr_name]):
+                    try:
+                        cand_info = self.herdr.get_agent(cand)
+                    except HerdrError:
                         continue
-                    info = cand_info
-                    active_target = cand
-                    break
-
-            if not info and auto_launch and str(ses_full["harness"] or "").strip():
-                try:
-                    l_res = self.ensure_session_pane(ses_full)
-                    if l_res.get("ready", True):
-                        pane_id = str(l_res.get("pane_id") or pane_id).strip()
-                        for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
-                            try:
-                                info = self.herdr.get_agent(cand)
-                                if info:
-                                    active_target = cand
-                                    break
-                            except HerdrError:
-                                continue
-                except HerdrError:
+                    if cand_info:
+                        cand_pane = _agent_field(cand_info, "pane_id")
+                        if cand == herdr_name and cand_pane and cand_pane != pane_id:
+                            continue
+                        info = cand_info
+                        active_target = cand
+                        break
+                if info and not _session_is_idle(info):
                     continue
 
-            if not info or not _session_is_idle(info):
+            needs_relaunch = (not pane_id) or (not info)
+            if needs_relaunch and (not auto_launch or not str(ses_full["harness"] or "").strip()):
                 continue
 
             new_attempt = int(row["attempt"]) + 1
@@ -864,7 +894,57 @@ class Conductor:
             if c_upd.rowcount == 0:
                 continue
 
-            if str(row["method"] or "") == "stop_hook":
+            if needs_relaunch:
+                try:
+                    l_res = self.ensure_session_pane(ses_full)
+                except HerdrError as exc:
+                    err_msg = f"[{exc.code}] {exc.message}"
+                    with self.store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE deliveries SET status = 'pending', error_text = ?, updated_at = ?
+                            WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
+                            """,
+                            (err_msg, utc_now(), dlv_id, new_attempt),
+                        )
+                    blocked_out.append(
+                        {
+                            "session_id": str(ses_full["session_id"]),
+                            "agent_name": agent_name,
+                            "harness": ses_full["harness"],
+                            "model": ses_full["model"],
+                            "ready": False,
+                            "error": err_msg,
+                        }
+                    )
+                    continue
+                if not l_res.get("ready", True):
+                    err_msg = str(l_res.get("error") or "agent not ready")
+                    with self.store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE deliveries SET status = 'pending', error_text = ?, updated_at = ?
+                            WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
+                            """,
+                            (err_msg, utc_now(), dlv_id, new_attempt),
+                        )
+                    blocked_out.append(l_res)
+                    continue
+                pane_id = str(l_res.get("pane_id") or pane_id).strip()
+                info = {}
+                for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
+                    try:
+                        cand_info = self.herdr.get_agent(cand)
+                    except HerdrError:
+                        continue
+                    if cand_info:
+                        info = cand_info
+                        active_target = cand
+                        break
+                if not info or not _session_is_idle(info):
+                    continue
+
+            if str(row["method"] or "") in {"stop_hook", "launch_pending"}:
                 payload_text = self._build_event_prompt(ev_obj, ses_full)
                 new_payload_sha = self.store.put_blob(payload_text)
             else:
@@ -895,9 +975,9 @@ class Conductor:
                     UPDATE deliveries
                     SET status = ?, error_text = ?, method = 'herdr_fallback',
                         payload_blob_sha256 = ?, last_nudge_at = ?, updated_at = ?
-                    WHERE delivery_id = ? AND status != 'picked_up'
+                    WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
                     """,
-                    (new_status, err, new_payload_sha, now_iso, now_iso, dlv_id),
+                    (new_status, err, new_payload_sha, now_iso, now_iso, dlv_id, new_attempt),
                 )
             nudges_out.append(
                 {

@@ -14,6 +14,7 @@ from typing import Any
 
 VERSION = "2.0.0-dev"
 SCHEMA_VERSION = 3
+CHECKOUT_OWNER_FILE = ".docket-checkout-owner.json"
 
 
 def utc_now() -> str:
@@ -110,13 +111,42 @@ def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
 
 
 def cleanup_run_workdirs(data_root: Path, run_id: str) -> dict[str, Any]:
-    """Remove temporary --checkout exports and run-scoped work directory for run_id only."""
+    """Remove owned --checkout exports and run-scoped work directory for run_id only."""
     errors: list[str] = []
-    chk_dir = data_root / "checkouts" / run_id
-    removed_checkout = _remove_dir_tree(chk_dir, errors)
+    checkouts_root = data_root / "checkouts"
+    work_root = data_root / "work"
+    removed_checkout = False
 
-    run_work_dir = data_root / "work" / run_id
-    removed_work = _remove_dir_tree(run_work_dir, errors)
+    if checkouts_root.is_symlink():
+        errors.append(f"{checkouts_root}: symlinked checkouts root skipped")
+    else:
+        chk_dir = checkouts_root / run_id
+        if chk_dir.is_symlink():
+            errors.append(f"{chk_dir}: symlinked run checkout directory skipped")
+        elif chk_dir.is_dir():
+            for child in sorted(chk_dir.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                marker = child / CHECKOUT_OWNER_FILE
+                if marker.is_file() and not marker.is_symlink():
+                    if _remove_dir_tree(child, errors):
+                        removed_checkout = True
+            try:
+                if not any(chk_dir.iterdir()):
+                    chk_dir.rmdir()
+                    removed_checkout = True
+            except OSError:
+                pass
+
+    removed_work = False
+    if work_root.is_symlink():
+        errors.append(f"{work_root}: symlinked work root skipped")
+    else:
+        run_work_dir = work_root / run_id
+        if run_work_dir.is_symlink():
+            errors.append(f"{run_work_dir}: symlinked run work directory skipped")
+        else:
+            removed_work = _remove_dir_tree(run_work_dir, errors)
 
     return {
         "run_id": run_id,

@@ -12,7 +12,7 @@ from typing import Any
 
 from .auth import authorize
 from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, normalize_herdr_name, sha256_bytes, sha256_json, utc_now
-from .errors import ConflictError, NotFoundError, ValidationError
+from .errors import ConflictError, DocketError, NotFoundError, ValidationError
 from .evidence import capture_tree, diff_trees, export_checkout, inspect_repo, resolve_and_materialize_tree
 from .gates import probe_baseline, run_fix_fail_before_gate, run_verify_commands
 from .storage import DocketStore
@@ -658,7 +658,7 @@ class DocketEngine:
     ) -> tuple[str, str | None, int]:
         if rnd is not None:
             conn.execute(
-                "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
+                "UPDATE rounds SET status = 'changes_requested', verdict = 'changes_requested' WHERE round_id = ?",
                 (rnd["round_id"],),
             )
         if not count_round:
@@ -689,8 +689,10 @@ class DocketEngine:
             return "escalated", "correction_round_cap", corr_rounds
         return "changes_requested", None, corr_rounds + 1
 
-    def refresh_ready_dependent_baselines_for_active_runs(self) -> int:
-        """Heal unblocked building dependents lacking baseline/release across active runs."""
+    def refresh_ready_dependent_baselines_for_active_runs(
+        self, *, skip_run_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        """Heal unblocked building dependents lacking baseline/release across active runs, isolating errors per run."""
         with self.store.read_tx() as conn:
             run_rows = conn.execute(
                 """
@@ -701,12 +703,41 @@ class DocketEngine:
                   AND (m.baseline_tree IS NULL OR (m.depends_on_json != '[]' AND m.baseline_ref_json IS NULL))
                 """
             ).fetchall()
-        healed = 0
+        healed_runs: list[str] = []
+        errors: list[dict[str, str]] = []
+        skipped = skip_run_ids or set()
         for rr in run_rows:
             rid = str(rr["run_id"])
-            self._refresh_ready_dependent_baselines(rid)
-            healed += 1
-        return healed
+            if rid in skipped:
+                continue
+            try:
+                self._refresh_ready_dependent_baselines(rid)
+                healed_runs.append(rid)
+            except DocketError as exc:
+                errors.append({"run_id": rid, "code": exc.code, "error": exc.message})
+        return {"healed_runs": healed_runs, "errors": errors}
+
+    def _heal_deferred_freeze_result(self, run_id: str, res: dict[str, Any]) -> dict[str, Any]:
+        """Refresh a deferred freeze response if its milestone dependencies are now approved."""
+        if not res.get("ready_to_build"):
+            self._refresh_ready_dependent_baselines(run_id, only_milestone_id=res["milestone_id"])
+            with self.store.read_tx() as conn:
+                ms_chk = conn.execute(
+                    "SELECT status, baseline_tree, baseline_ref_json, revision FROM milestones WHERE milestone_id = ?",
+                    (res["milestone_id"],),
+                ).fetchone()
+            if (
+                ms_chk is not None
+                and ms_chk["status"] == "building"
+                and (ms_chk["baseline_tree"] or ms_chk["baseline_ref_json"])
+            ):
+                updated = dict(res)
+                updated["baseline_tree"] = ms_chk["baseline_tree"]
+                updated["revision"] = int(ms_chk["revision"])
+                updated["ready_to_build"] = True
+                self.store.update_operation_result(updated["request_id"], "contract.freeze", updated)
+                return updated
+        return res
 
     # ------------------------------------------------------------------
     # Typed Mutating Commands
@@ -1027,10 +1058,14 @@ class DocketEngine:
                 """,
                 (contract_id, ms_status, new_rev, utc_now(), milestone_id),
             )
+            crit_sid: str | None = None
             if critique_required:
-                self._ensure_role_session(conn, run_row, ms_row, "reviewer")
+                crit_sid = self._ensure_role_session(conn, run_row, ms_row, "reviewer")
             event_type = "contract.critique_required" if critique_required else "contract.drafted"
             target_role = "reviewer" if critique_required else "human"
+            ev_payload: dict[str, Any] = {"contract_id": contract_id, "critique_triggers": critique_triggers}
+            if critique_required and crit_sid:
+                ev_payload["session_id"] = crit_sid
             event_id = self.store.emit_event(
                 conn,
                 "run",
@@ -1038,7 +1073,7 @@ class DocketEngine:
                 event_type,
                 milestone_id=milestone_id,
                 target_role=target_role,
-                payload={"contract_id": contract_id, "critique_triggers": critique_triggers},
+                payload=ev_payload,
             )
             return {
                 "run_id": run_id,
@@ -1196,8 +1231,12 @@ class DocketEngine:
                 "UPDATE milestones SET status = ?, revision = ?, updated_at = ? WHERE milestone_id = ?",
                 (ms_status, new_rev, utc_now(), milestone_id),
             )
+            crit_sid: str | None = None
             if mode == "force":
-                self._ensure_role_session(conn, run_row, ms_row, "reviewer")
+                crit_sid = self._ensure_role_session(conn, run_row, ms_row, "reviewer")
+            ov_payload: dict[str, Any] = {"mode": mode}
+            if mode == "force" and crit_sid:
+                ov_payload["session_id"] = crit_sid
             event_id = self.store.emit_event(
                 conn,
                 "run",
@@ -1205,7 +1244,7 @@ class DocketEngine:
                 "contract.critique_overridden",
                 milestone_id=milestone_id,
                 target_role="reviewer" if mode == "force" else "human",
-                payload={"mode": mode},
+                payload=ov_payload,
             )
             return {
                 "run_id": run_id,
@@ -1241,7 +1280,7 @@ class DocketEngine:
         }
         cached = self.store.lookup_operation(request_id, "contract.freeze", caller, request_payload)
         if cached is not None:
-            return cached
+            return self._heal_deferred_freeze_result(run_id, dict(cached))
 
         baseline_capture: dict[str, Any] | None = None
         observed_revision: int
@@ -1281,16 +1320,7 @@ class DocketEngine:
                     "Pre-code critique is required before freezing this contract.",
                     details={"triggers": json.loads(ctr_r["critique_triggers_json"])},
                 )
-            deps_r = json.loads(ms_row_r["depends_on_json"])
-            deps_ready = True
-            for dep in deps_r:
-                dep_row = conn.execute(
-                    "SELECT status FROM milestones WHERE run_id = ? AND code = ?",
-                    (run_id, dep),
-                ).fetchone()
-                if dep_row is None or dep_row["status"] != "approved":
-                    deps_ready = False
-                    break
+            deps_ready = self._deps_all_approved(conn, run_id, ms_row_r["depends_on_json"])
             repo_root = run_row_r["repo_root"]
         if repo_root and deps_ready:
             baseline_capture = capture_tree(self.store, repo_root, scope=run_id)
@@ -1472,20 +1502,8 @@ class DocketEngine:
                 "event_id": event_id,
             }
 
-        res, replayed = self.store.run_idempotent_ex(request_id, "contract.freeze", caller, payload, op)
-        if not res.get("ready_to_build"):
-            self._refresh_ready_dependent_baselines(run_id, only_milestone_id=res["milestone_id"])
-            with self.store.read_tx() as conn:
-                ms_chk = conn.execute(
-                    "SELECT baseline_tree, baseline_ref_json, revision FROM milestones WHERE milestone_id = ?",
-                    (res["milestone_id"],),
-                ).fetchone()
-            if ms_chk is not None and (ms_chk["baseline_tree"] or ms_chk["baseline_ref_json"]):
-                res["baseline_tree"] = ms_chk["baseline_tree"]
-                res["revision"] = int(ms_chk["revision"])
-                res["ready_to_build"] = True
-                self.store.update_operation_result(res["request_id"], "contract.freeze", res)
-        return res
+        res, _ = self.store.run_idempotent_ex(request_id, "contract.freeze", caller, payload, op)
+        return self._heal_deferred_freeze_result(run_id, res)
 
     def amend_contract(
         self,
@@ -3023,21 +3041,28 @@ class DocketEngine:
                             if rnd is not None
                             else None
                         )
-                        non_approve_answer = conn.execute(
-                            """
-                            SELECT 1 FROM questions
-                            WHERE run_id = ? AND milestone_id = ? AND kind = 'holding_question'
-                              AND status = 'answered' AND answer_choice != 'approve'
-                              AND (? IS NULL OR round_id = ? OR round_id IS NULL)
-                            LIMIT 1
-                            """,
-                            (
-                                run_id,
-                                milestone_id,
-                                rnd["round_id"] if rnd is not None else None,
-                                rnd["round_id"] if rnd is not None else None,
-                            ),
-                        ).fetchone()
+                        if rnd is not None:
+                            non_approve_answer = conn.execute(
+                                """
+                                SELECT 1 FROM questions
+                                WHERE run_id = ? AND milestone_id = ? AND kind = 'holding_question'
+                                  AND status = 'answered' AND answer_choice != 'approve'
+                                  AND round_id = ?
+                                LIMIT 1
+                                """,
+                                (run_id, milestone_id, rnd["round_id"]),
+                            ).fetchone()
+                        else:
+                            non_approve_answer = conn.execute(
+                                """
+                                SELECT 1 FROM questions
+                                WHERE run_id = ? AND milestone_id = ? AND kind = 'holding_question'
+                                  AND status = 'answered' AND answer_choice != 'approve'
+                                  AND round_id IS NULL
+                                LIMIT 1
+                                """,
+                                (run_id, milestone_id),
+                            ).fetchone()
                         if (
                             clean_choice == "approve"
                             and non_approve_answer is None
@@ -3477,12 +3502,16 @@ class DocketEngine:
                     new_r_gen = max_r_gen + 1
                     r_logical = normalize_herdr_name(f"{ms_row['code']}-reviewer-g{new_r_gen}")
                     r_hname = self._make_herdr_name(r_logical, new_r_sid)
+                    max_prior_ev = int(
+                        conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
+                    )
                     conn.execute(
                         """
                         INSERT INTO sessions (
                             session_id, workflow_kind, workflow_id, milestone_id, role,
-                            agent_name, herdr_name, harness, model, generation, status, created_at, updated_at
-                        ) VALUES (?, 'run', ?, ?, 'reviewer', ?, ?, ?, ?, ?, 'pending', ?, ?)
+                            agent_name, herdr_name, harness, model, generation, last_seen_event_id,
+                            status, created_at, updated_at
+                        ) VALUES (?, 'run', ?, ?, 'reviewer', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                         """,
                         (
                             new_r_sid,
@@ -3493,6 +3522,7 @@ class DocketEngine:
                             new_rh,
                             new_rm,
                             new_r_gen,
+                            max_prior_ev,
                             now,
                             now,
                         ),

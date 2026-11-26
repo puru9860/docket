@@ -88,7 +88,12 @@ def record_decision_feedback(
     verdict = str(decision_result.get("verdict", ""))
     round_num = int(decision_result.get("correction_rounds", 0))
 
-    for fnd in decision_result.get("findings") or []:
+    findings_to_record = (
+        []
+        if decision_result.get("approved_via_waiver")
+        else (decision_result.get("findings") or [])
+    )
+    for fnd in findings_to_record:
         bucket = fnd.get("bucket")
         status = fnd.get("status")
         if bucket == "in_scope_defect" and status != "queued":

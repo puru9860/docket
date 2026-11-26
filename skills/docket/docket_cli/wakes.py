@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from .feedback import resolve_state_dir
 from .storage import DocketStore
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "hooks"
+_DOCKET_BIN = Path(__file__).resolve().parent.parent / "bin" / "docket"
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
 
 
@@ -286,15 +288,24 @@ def event_is_actionable(
             return False
         if ms_id:
             m = conn.execute(
-                "SELECT status, baseline_tree, active_contract_id FROM milestones WHERE milestone_id = ?",
+                """
+                SELECT status, baseline_tree, baseline_ref_json, depends_on_json,
+                       active_contract_id, current_round
+                FROM milestones WHERE milestone_id = ?
+                """,
                 (ms_id,),
             ).fetchone()
             if m is None or m["status"] == "cancelled":
                 return False
             m_st = str(m["status"])
             if m_st == "approved":
-                return ev_type == "round.approved" and ses["role"] == "planner"
-            has_ready_baseline = (not r["repo_root"]) or (m["baseline_tree"] is not None)
+                return ev_type in {"round.approved", "question.answered"} and ses["role"] == "planner"
+            if r["repo_root"]:
+                has_ready_baseline = m["baseline_tree"] is not None
+            else:
+                has_ready_baseline = (m["baseline_ref_json"] is not None) or (
+                    str(m["depends_on_json"] or "[]") == "[]"
+                )
             if ev_type == "contract.frozen":
                 return m_st in {"building", "changes_requested"} and has_ready_baseline
             if ev_type == "contract.amended":
@@ -307,10 +318,23 @@ def event_is_actionable(
                 if ses["role"] == "builder":
                     return m_st in {"building", "changes_requested"} and has_ready_baseline
                 return False
-            if ev_type == "round.changes_requested" and m_st != "changes_requested":
-                return False
-            if ev_type == "round.submitted" and m_st != "submitted":
-                return False
+            if ev_type == "round.changes_requested":
+                if m_st != "changes_requested":
+                    return False
+                if payload_obj.get("round_number") is not None and int(payload_obj["round_number"]) != int(m["current_round"]):
+                    return False
+            if ev_type == "round.submitted":
+                if m_st != "submitted":
+                    return False
+                if payload_obj.get("round_number") is not None and int(payload_obj["round_number"]) != int(m["current_round"]):
+                    return False
+                if payload_obj.get("round_id"):
+                    cur_rnd = conn.execute(
+                        "SELECT round_id FROM rounds WHERE milestone_id = ? AND round_number = ?",
+                        (ms_id, int(m["current_round"])),
+                    ).fetchone()
+                    if cur_rnd is None or str(cur_rnd["round_id"]) != str(payload_obj["round_id"]):
+                        return False
             if ev_type in {"contract.critique_required", "contract.critique_overridden"}:
                 if m_st != "critique":
                     return False
@@ -326,6 +350,8 @@ def event_is_actionable(
             return False
         if ev_type in {"discuss.created", "discuss.message_posted"} and c["floor_holder"] != ses["agent_name"]:
             return False
+        if ev_type == "discuss.round_cap":
+            return ses["role"] == "planner"
         return True
     if kind == "spawn":
         if ev.get("target_role") == "planner" or ev_type in {"spawn.worker_done", "spawn.batch_done"}:
@@ -388,10 +414,12 @@ def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
                         (workflow_kind = 'run' AND workflow_id = ?)
                         OR (workflow_kind = 'spawn' AND target_role = 'planner'
                             AND workflow_id IN (SELECT DISTINCT batch_id FROM spawns WHERE run_id = ?))
+                        OR (workflow_kind = 'discuss' AND target_role = 'planner'
+                            AND workflow_id IN (SELECT conversation_id FROM conversations WHERE run_id = ?))
                       )
                     ORDER BY event_id ASC LIMIT 100
                     """,
-                    (after_cursor, eff_id, eff_id),
+                    (after_cursor, eff_id, eff_id, eff_id),
                 ).fetchall()
             else:
                 clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
@@ -612,10 +640,12 @@ def watch_for_wake(
                             (workflow_kind = 'run' AND workflow_id = ?)
                             OR (workflow_kind = 'spawn' AND target_role = 'planner'
                                 AND workflow_id IN (SELECT DISTINCT batch_id FROM spawns WHERE run_id = ?))
+                            OR (workflow_kind = 'discuss' AND target_role = 'planner'
+                                AND workflow_id IN (SELECT conversation_id FROM conversations WHERE run_id = ?))
                           )
                         ORDER BY event_id ASC LIMIT 100
                         """,
-                        (page_cursor, eff_id, eff_id),
+                        (page_cursor, eff_id, eff_id, eff_id),
                     ).fetchall()
                 else:
                     clauses = ["event_id > ?"]
@@ -713,13 +743,13 @@ def watch_for_wake(
                         conn.execute(
                             """
                             UPDATE deliveries
-                            SET status = 'sent', updated_at = ?
+                            SET status = 'sent', method = 'stop_hook', updated_at = ?
                             WHERE delivery_id = ? AND status IN ('pending', 'failed')
                             """,
                             (now, dlv_id),
                         )
             ack_hint = (
-                f" | ack: docket ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
+                f" | ack: python3 {shlex.quote(str(_DOCKET_BIN))} ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
                 if (session_id and dlv_id)
                 else ""
             )
