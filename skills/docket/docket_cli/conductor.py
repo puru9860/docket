@@ -72,7 +72,7 @@ class Conductor:
         raise HerdrError("HERDR_NO_ANCHOR_PANE", "Could not obtain anchor pane from herdr tab create.")
 
     def ensure_session_pane(self, ses: sqlite3.Row) -> dict[str, Any]:
-        """Split a visible Herdr pane, start the interactive agent, and register hook routing."""
+        """Split/reuse a visible Herdr pane, start interactive agent, and register hook routing."""
         session_id = str(ses["session_id"])
         agent_name = str(ses["agent_name"])
         harness = str(ses["harness"] or "").strip()
@@ -80,40 +80,100 @@ class Conductor:
         if not harness:
             raise HerdrError("HARNESS_MISSING", f"Session {session_id!r} has no harness configured.")
 
-        anchor_pane = self._find_or_create_anchor_pane()
-        pane_env = {
-            "DOCKET_PROJECT": str(self.store.project_root),
-            "DOCKET_SESSION_ID": session_id,
-            "DOCKET_ROLE": str(ses["role"]),
-        }
-        if self.state_dir is not None:
-            pane_env["DOCKET_STATE_DIR"] = str(self.state_dir)
-        elif os.environ.get("DOCKET_STATE_DIR", "").strip():
-            pane_env["DOCKET_STATE_DIR"] = os.environ["DOCKET_STATE_DIR"].strip()
-        if self.config_dir is not None:
-            pane_env["DOCKET_CONFIG_DIR"] = str(self.config_dir)
-        elif os.environ.get("DOCKET_CONFIG_DIR", "").strip():
-            pane_env["DOCKET_CONFIG_DIR"] = os.environ["DOCKET_CONFIG_DIR"].strip()
-        if os.environ.get("PYTHONPYCACHEPREFIX", "").strip():
-            pane_env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"].strip()
-
-        split_res = self.herdr.split_pane(
-            anchor_pane,
-            cwd=self.store.project_root,
-            env=pane_env,
-        )
-        pane_obj = split_res.get("pane") if isinstance(split_res, dict) else None
-        pane_id = str((pane_obj or {}).get("pane_id") or "")
+        pane_id = str(ses["pane_id"] or "").strip()
         if not pane_id:
-            raise HerdrError("HERDR_SPLIT_FAILED", f"split_pane returned no pane_id for {session_id!r}.")
+            anchor_pane = self._find_or_create_anchor_pane()
+            pane_env = {
+                "DOCKET_PROJECT": str(self.store.project_root),
+                "DOCKET_SESSION_ID": session_id,
+                "DOCKET_ROLE": str(ses["role"]),
+            }
+            if self.state_dir is not None:
+                pane_env["DOCKET_STATE_DIR"] = str(self.state_dir)
+            elif os.environ.get("DOCKET_STATE_DIR", "").strip():
+                pane_env["DOCKET_STATE_DIR"] = os.environ["DOCKET_STATE_DIR"].strip()
+            if self.config_dir is not None:
+                pane_env["DOCKET_CONFIG_DIR"] = str(self.config_dir)
+            elif os.environ.get("DOCKET_CONFIG_DIR", "").strip():
+                pane_env["DOCKET_CONFIG_DIR"] = os.environ["DOCKET_CONFIG_DIR"].strip()
+            if os.environ.get("PYTHONPYCACHEPREFIX", "").strip():
+                pane_env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"].strip()
 
-        launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
-        self.herdr.start_agent(agent_name, harness, pane_id, launch_args=launch_args)
+            split_res = self.herdr.split_pane(
+                anchor_pane,
+                cwd=self.store.project_root,
+                env=pane_env,
+            )
+            pane_obj = split_res.get("pane") if isinstance(split_res, dict) else None
+            pane_id = str((pane_obj or {}).get("pane_id") or "")
+            if not pane_id:
+                raise HerdrError("HERDR_SPLIT_FAILED", f"split_pane returned no pane_id for {session_id!r}.")
+            # Persist pane_id immediately so retries never split duplicate panes.
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "UPDATE sessions SET pane_id = ?, updated_at = ? WHERE session_id = ?",
+                    (pane_id, utc_now(), session_id),
+                )
+
+        existing_info: dict[str, Any] = {}
+        try:
+            existing_info = self.herdr.get_agent(agent_name)
+        except HerdrError:
+            existing_info = {}
+
+        if existing_info:
+            cur_status = _agent_status_str(existing_info)
+            if cur_status == "blocked":
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET status = 'idle', updated_at = ? WHERE session_id = ?",
+                        (utc_now(), session_id),
+                    )
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": pane_id,
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "error": "agent is blocked waiting for interactive confirmation",
+                }
+        else:
+            launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
+            try:
+                self.herdr.start_agent(agent_name, harness, pane_id, launch_args=launch_args)
+            except HerdrError as exc:
+                if exc.code != "agent_not_ready":
+                    raise
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET status = 'idle', updated_at = ? WHERE session_id = ?",
+                        (utc_now(), session_id),
+                    )
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": pane_id,
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "error": exc.message,
+                }
 
         harness_ref: str | None = None
         for target in (agent_name, pane_id):
             try:
                 agent_info = self.herdr.get_agent(target)
+                if _agent_status_str(agent_info) == "blocked":
+                    return {
+                        "session_id": session_id,
+                        "agent_name": agent_name,
+                        "pane_id": pane_id,
+                        "harness": harness,
+                        "model": model,
+                        "ready": False,
+                        "error": "agent is blocked waiting for interactive confirmation",
+                    }
                 harness_ref = _agent_field(agent_info, "agent_session") or None
                 if harness_ref:
                     break
@@ -145,6 +205,7 @@ class Conductor:
             "harness": harness,
             "model": model,
             "harness_session_ref": harness_ref,
+            "ready": True,
         }
 
     def _matching_sessions(
@@ -267,6 +328,7 @@ class Conductor:
         events = self.store.read_events(after_event_id=after_event_id, limit=200)
         cursor = int(after_event_id)
         launched_out: list[dict[str, Any]] = []
+        blocked_out: list[dict[str, Any]] = []
         deliveries_out: list[dict[str, Any]] = []
         freshly_delivered_ids: set[str] = set()
 
@@ -279,11 +341,18 @@ class Conductor:
             for ses in targets:
                 ses_id = str(ses["session_id"])
                 has_pane = bool(str(ses["pane_id"] or "").strip())
-                if not has_pane:
-                    if auto_launch and str(ses["harness"] or "").strip():
-                        launched_out.append(self.ensure_session_pane(ses))
-                    else:
+                needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
+                    str(ses["harness"] or "").strip()
+                )
+                if needs_launch and auto_launch:
+                    launch_res = self.ensure_session_pane(ses)
+                    if not launch_res.get("ready", True):
+                        blocked_out.append(launch_res)
                         continue
+                    if not has_pane:
+                        launched_out.append(launch_res)
+                elif not has_pane:
+                    continue
 
                 with self.store.read_tx() as conn:
                     already = conn.execute(
@@ -369,6 +438,7 @@ class Conductor:
             "cursor": cursor,
             "events_seen": len(events),
             "launched": launched_out,
+            "blocked": blocked_out,
             "deliveries": deliveries_out,
             "fallback_nudges": nudges_out,
         }

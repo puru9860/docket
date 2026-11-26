@@ -72,6 +72,13 @@ class FakeHerdr:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
         if args[:2] == ["agent", "get"]:
             name = args[2]
+            if name not in self.agent_sessions and not name.startswith("sol-idle"):
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    "",
+                    json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}),
+                )
             st = self.agent_states.get(name, "idle" if name in self.idle_agents else "working")
             sid = self.agent_sessions.get(name, f"native-{name}")
             return subprocess.CompletedProcess(
@@ -438,6 +445,57 @@ class Phase4TransportTests(unittest.TestCase):
         )
         self.assertEqual(collected["total"], 70 + 180 + 40)
         self.assertTrue((st_dir / "feedback.jsonl").is_file())
+
+    def test_conductor_agent_not_ready_persists_pane_without_duplicate_split(self) -> None:
+        # Simulate Herdr failing agent start with agent_not_ready (e.g. trust dialog)
+        calls: list[list[str]] = []
+        split_count = 0
+        started_once = False
+
+        def blocked_runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal split_count, started_once
+            calls.append(list(argv))
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "w1:p0"}}}), ""
+                )
+            if args[:2] == ["pane", "split"]:
+                split_count += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"pane": {"pane_id": f"w1:p{split_count}"}}}), ""
+                )
+            if args[:2] == ["agent", "start"]:
+                started_once = True
+                return subprocess.CompletedProcess(
+                    argv, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "blocked on trust prompt"}})
+                )
+            if args[:2] == ["agent", "get"]:
+                if not started_once:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}})
+                    )
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "blocked", "pane_id": "w1:p1"}}}), ""
+                )
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        sb = self.collab.create_spawn_batch(
+            "planner",
+            workers=[{"worker_name": "blk-w1", "harness": "claude", "brief": "Wait on trust"}],
+        )
+        cond = Conductor(self.store, HerdrClient(self.project, runner=blocked_runner), config_dir=self.cfg_dir, state_dir=self.root / "st_blk")
+        r1 = cond.step(after_event_id=0, auto_launch=True)
+        self.assertEqual(len(r1["blocked"]), 1)
+        self.assertEqual(split_count, 1)
+
+        # Second step reuses persisted w1:p1 and NEVER splits a duplicate pane or calls start_agent again!
+        r2 = cond.step(after_event_id=0, auto_launch=True)
+        self.assertEqual(len(r2["blocked"]), 1)
+        self.assertEqual(split_count, 1)
+        self.assertEqual(sum(1 for c in calls if c[1:3] == ["agent", "start"]), 1)
 
     def test_usage_readers_sync_and_finish_cleanup(self) -> None:
         # Claude JSONL fixture
