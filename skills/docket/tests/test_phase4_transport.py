@@ -25,8 +25,8 @@ from docket_cli.engine import DocketEngine
 from docket_cli.errors import ConflictError
 from docket_cli.herdr import HerdrClient, build_launch_args, deliver_to_session
 from docket_cli.storage import DocketStore
-from docket_cli.usage import parse_transcript_usage, sync_skill
-from docket_cli.wakes import ack_pickup, run_doctor, watch_for_wake
+from docket_cli.usage import collect_run_usage, parse_transcript_usage, sync_skill
+from docket_cli.wakes import ack_pickup, register_session_hook, run_doctor, watch_for_wake
 
 
 class FakeHerdr:
@@ -36,12 +36,32 @@ class FakeHerdr:
         self.calls: list[list[str]] = []
         self.prompts: list[tuple[str, str]] = []
         self.agent_states: dict[str, str] = {}
+        self.agent_sessions: dict[str, str] = {}
         self.idle_agents = set(idle_agents or set())
         self.turn_transitions = dict(turn_transitions or {})
+        self.pane_counter = 10
 
     def __call__(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         args = argv[1:]
+        if args[:2] == ["tab", "list"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+        if args[:2] == ["tab", "create"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "w1:p0"}}}),
+                "",
+            )
+        if args[:2] == ["pane", "split"]:
+            self.pane_counter += 1
+            pid = f"w1:p{self.pane_counter}"
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": pid}}}), "")
+        if args[:2] == ["agent", "start"]:
+            name = args[2]
+            self.agent_sessions[name] = f"native-{name}"
+            self.agent_states[name] = "idle"
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
         if args[:2] == ["agent", "prompt"]:
             name, text = args[2], args[3]
             self.prompts.append((name, text))
@@ -53,7 +73,10 @@ class FakeHerdr:
         if args[:2] == ["agent", "get"]:
             name = args[2]
             st = self.agent_states.get(name, "idle" if name in self.idle_agents else "working")
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"name": name, "state": st}}}), "")
+            sid = self.agent_sessions.get(name, f"native-{name}")
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"result": {"agent": {"name": name, "state": st, "agent_session": sid}}}), ""
+            )
         if args[:2] == ["pane", "read"]:
             return subprocess.CompletedProcess(argv, 0, "working...\n", "")
         return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
@@ -84,6 +107,18 @@ class Phase4TransportTests(unittest.TestCase):
         args = build_launch_args("codex", "gpt-6.2-sol", config_dir=self.cfg_dir)
         self.assertNotIn("--yolo", args)
         self.assertEqual(args[-2:], ["-m", "gpt-6.2-sol"])
+
+        oc_args = build_launch_args("opencode", "muse-spark", config_dir=self.cfg_dir)
+        self.assertEqual(oc_args, ["--auto", "--model", "muse-spark"])
+
+        set_harness(
+            "agy",
+            launch_args=["--dangerously-skip-permissions"],
+            alias_quirks={"already_passes_skip_permissions": True},
+            config_dir=self.cfg_dir,
+        )
+        agy_args = build_launch_args("agy", "gemini-4-hydrogen-high", config_dir=self.cfg_dir)
+        self.assertEqual(agy_args, ["--model", "gemini-4-hydrogen-high"])
 
         c_args = build_launch_args("claude", "claude-opus-5-5", config_dir=self.cfg_dir)
         self.assertEqual(c_args, ["--model", "claude-opus-5-5"])
@@ -183,51 +218,31 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(res["fallback_nudges"][0]["status"], "started")
 
     def test_wakes_generation_ack_hook_wrapper_and_doctor(self) -> None:
-        # doctor --test-wake passes self-test cleanly
+        # doctor --test-wake exercises wake.sh and agy-wake.sh end-to-end
         doc = run_doctor(self.store, test_wake=True, config_dir=self.cfg_dir)
         self.assertTrue(doc["ok"])
         self.assertTrue(doc["test_wake"]["passed"])
         self.assertTrue(doc["test_wake"]["stale_generation_rejected"])
+        self.assertEqual(doc["test_wake"]["wake_exit_code"], 2)
+        self.assertEqual(doc["test_wake"]["agy_decision"], "continue")
+        self.assertEqual(doc["test_wake"]["after_pickup_exit_code"], 0)
+        self.assertEqual(doc["test_wake"]["finished_run_exit_code"], 0)
 
         # Empty store watch times out with exit 0
         code0, _ = watch_for_wake(self.store, after_event_id=0, timeout=0.05)
         self.assertEqual(code0, 0)
 
-        # Hook wrapper wake.sh maps exit 0 -> 0 cleanly, and exit 3 -> exit 2 with banner on stderr
+        # Register session with native ref & test wake.sh from an unrelated cwd via stdin JSON
         wake_sh = SKILL_DIR / "hooks" / "wake.sh"
         env = dict(os.environ)
         env["PYTHONPYCACHEPREFIX"] = str(self.root / ".pycache_hook")
+        env["DOCKET_STATE_DIR"] = str(self.root / "hook_state")
+        env["DOCKET_CONFIG_DIR"] = str(self.cfg_dir)
         env["DOCKET_WATCH_TIMEOUT"] = "0.05"
         env.pop("DOCKET_ROLE", None)
-        env.pop("DOCKET_WORKFLOW_KIND", None)
-        env.pop("DOCKET_WORKFLOW_ID", None)
+        env.pop("DOCKET_SESSION_ID", None)
 
-        r_quiet = subprocess.run(
-            ["bash", str(wake_sh)],
-            cwd=str(self.project),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(r_quiet.returncode, 0, r_quiet.stderr)
-
-        with self.store.write_tx() as conn:
-            self.store.emit_event(conn, "run", "R1", "contract.frozen", target_role="builder")
-
-        env["DOCKET_ROLE"] = "builder"
-        r_wake = subprocess.run(
-            ["bash", str(wake_sh)],
-            cwd=str(self.project),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(r_wake.returncode, 2, r_wake.stderr)
-        self.assertIn("[docket wake]", r_wake.stderr)
-
-        # Direct stale ack_pickup rejection check
+        run_id = "run_hook_1"
         ses_id = new_id("ses")
         dlv_id = new_id("dlv")
         sha = self.store.put_blob("hi")
@@ -235,14 +250,23 @@ class Phase4TransportTests(unittest.TestCase):
         with self.store.write_tx() as conn:
             conn.execute(
                 """
+                INSERT INTO runs (
+                    run_id, title, goal, role_mode, authority_mode, status,
+                    revision, created_at, updated_at
+                ) VALUES (?, 'Wake', 'Test', '2-role', 'planner-proxy', 'active', 1, ?, ?)
+                """,
+                (run_id, now, now),
+            )
+            conn.execute(
+                """
                 INSERT INTO sessions (
                     session_id, workflow_kind, workflow_id, role, agent_name,
-                    generation, status, created_at, updated_at
-                ) VALUES (?, 'run', 'R1', 'builder', 'b1', 2, 'active', ?, ?)
+                    harness_session_ref, generation, status, created_at, updated_at
+                ) VALUES (?, 'run', ?, 'builder', 'b1', 'native-b1', 2, 'active', ?, ?)
                 """,
-                (ses_id, now, now),
+                (ses_id, run_id, now, now),
             )
-            ev = self.store.emit_event(conn, "run", "R1", "round.changes_requested")
+            ev = self.store.emit_event(conn, "run", run_id, "round.changes_requested", target_role="builder")
             conn.execute(
                 """
                 INSERT INTO deliveries (
@@ -252,9 +276,144 @@ class Phase4TransportTests(unittest.TestCase):
                 """,
                 (dlv_id, ev, ses_id, sha, now, now),
             )
+        register_session_hook(
+            self.store,
+            session_id=ses_id,
+            harness_session_ref="native-b1",
+            state_dir=self.root / "hook_state",
+        )
+
+        # Unrelated outside cwd resolves via stdin session_id & hook-roots and wakes (exit 2)
+        outside = self.root / "unrelated_cwd"
+        outside.mkdir()
+        r_wake = subprocess.run(
+            ["bash", str(wake_sh)],
+            cwd=str(outside),
+            env=env,
+            input=json.dumps({"session_id": "native-b1"}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r_wake.returncode, 2, r_wake.stderr)
+        self.assertIn("[docket wake]", r_wake.stderr)
+
         with self.assertRaises(ConflictError) as ctx_stale:
             ack_pickup(self.store, delivery_id=dlv_id, session_id=ses_id, generation=1)
         self.assertEqual(ctx_stale.exception.code, "STALE_GENERATION")
+
+    def test_conductor_auto_pane_launch_and_transcript_discovery(self) -> None:
+        # Auto-launch opencode session via Conductor on a newly frozen milestone
+        run = self.engine.create_run(
+            "planner",
+            title="AutoLaunch",
+            goal="Launch visible panes",
+            planner_harness="opencode",
+            planner_model="muse-spark",
+            reviewer_harness="codex",
+            reviewer_model="gpt-6.2-sol",
+        )
+        rid = run["run_id"]
+        self.engine.add_milestone("planner", rid, code="M01", title="Auto")
+        self.engine.draft_contract(
+            "planner",
+            rid,
+            "M01",
+            summary="Contract",
+            criteria=[{"criterion_id": "A1", "kind": "feature", "description": "x", "boundary_check": "y"}],
+            boundary_rows=[
+                {
+                    "entry_point": "e",
+                    "state_read": "s",
+                    "write_side_effect": "w",
+                    "overlapping_actor": "n",
+                    "distinguishing_check": "c",
+                    "trigger_facts": {
+                        "shared_durable_state": {"answer": "no", "citation": "x"},
+                        "retry_across_commit_and_io": {"answer": "no", "citation": "x"},
+                        "unproven_native_integration": {"answer": "no", "citation": "x"},
+                        "unclear_boundaries": {"answer": "no", "citation": "x"},
+                    },
+                }
+            ],
+        )
+        self.engine.freeze_contract("planner", rid, "M01", user_instruction="Freeze M01")
+
+        fake = FakeHerdr()
+        st_dir = self.root / "st_auto"
+        conductor = Conductor(
+            self.store,
+            HerdrClient(self.project, runner=fake),
+            config_dir=self.cfg_dir,
+            state_dir=st_dir,
+        )
+        res = conductor.step(after_event_id=0, auto_launch=True)
+        self.assertEqual(len(res["launched"]), 1)
+        self.assertEqual(res["launched"][0]["harness"], "opencode")
+        start_call = next(c for c in fake.calls if c[1:3] == ["agent", "start"])
+        self.assertIn("--auto", start_call)
+        self.assertIn("--model", start_call)
+        self.assertEqual(len(res["deliveries"]), 1)
+
+        # Populate Claude, multi-shard Codex, and agy transcripts matching session refs
+        c_dir = self.root / "claude_home"
+        x_dir = self.root / "codex_home"
+        a_dir = self.root / "agy_home"
+        c_proj = c_dir / "projects" / "p1"
+        c_proj.mkdir(parents=True)
+        (c_proj / "native-M01-builder.jsonl").write_text(
+            json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50, "output_tokens": 20}}}) + "\n",
+            encoding="utf-8",
+        )
+        x_sess = x_dir / "sessions" / "2026" / "11" / "26"
+        x_sess.mkdir(parents=True)
+        (x_sess / "rollout-20261126-native-codex-1.jsonl").write_text(
+            json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"model": "gpt-6.2-sol", "last_token_usage": {"input_tokens": 100, "output_tokens": 40}}}}) + "\n",
+            encoding="utf-8",
+        )
+        (x_sess / "rollout-20261126-native-codex-1_shard2.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "native-codex-1"}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"model": "gpt-6.2-sol", "last_token_usage": {"input_tokens": 30, "output_tokens": 10}}}}) + "\n",
+            encoding="utf-8",
+        )
+        a_log = a_dir / "brain" / "native-agy-1" / ".system_generated" / "logs"
+        a_log.mkdir(parents=True)
+        (a_log / "transcript_full.jsonl").write_text(
+            json.dumps({"model": "gemini-4-hydrogen-high", "usage": {"input_tokens": 25, "output_tokens": 15}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Bind sessions directly to test all 3 harnesses on the same run
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET harness = 'claude', harness_session_ref = 'native-M01-builder' WHERE workflow_id = ? AND role = 'builder'",
+                (rid,),
+            )
+            conn.execute(
+                "UPDATE sessions SET harness = 'codex', harness_session_ref = 'native-codex-1' WHERE workflow_id = ? AND role = 'reviewer'",
+                (rid,),
+            )
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, workflow_kind, workflow_id, role, agent_name,
+                    harness, harness_session_ref, generation, status, created_at, updated_at
+                ) VALUES ('ses_agy_test', 'run', ?, 'planner', 'p1', 'agy', 'native-agy-1', 1, 'active', ?, ?)
+                """,
+                (rid, utc_now(), utc_now()),
+            )
+
+        collected = collect_run_usage(
+            self.store,
+            rid,
+            record=True,
+            state_dir=st_dir,
+            claude_dir=c_dir,
+            codex_dir=x_dir,
+            agy_dir=a_dir,
+        )
+        self.assertEqual(collected["total"], 70 + 180 + 40)
+        self.assertTrue((st_dir / "feedback.jsonl").is_file())
 
     def test_usage_readers_sync_and_finish_cleanup(self) -> None:
         # Claude JSONL fixture

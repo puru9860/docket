@@ -100,19 +100,21 @@ def run_fix_fail_before_gate(
     fix_checks: dict[str, str],
     *,
     timeout: int = 60,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Run public-entry fail-before/pass-after checks on isolated baseline and candidate trees."""
     if not fix_checks:
         return {"overall": "skipped", "checks": []}
 
-    work_root = ensure_private_dir(store.data_root / "work")
+    work_base = store.data_root / "work" / scope if scope else (store.data_root / "work")
+    work_root = ensure_private_dir(work_base)
     tag = new_id("fg")
     base_dir = work_root / f"{tag}-base"
     cand_dir = work_root / f"{tag}-cand"
 
     try:
-        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True)
-        export_checkout(store, repo_info, candidate_tree, cand_dir, symlink_deps=True)
+        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, scope=scope)
+        export_checkout(store, repo_info, candidate_tree, cand_dir, symlink_deps=True, scope=scope)
 
         checks: list[dict[str, Any]] = []
         any_failed = False
@@ -165,12 +167,14 @@ def probe_baseline(
     cmd: str,
     *,
     timeout: int = 60,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Run a diagnostic probe against an isolated export of baseline_tree."""
-    work_root = ensure_private_dir(store.data_root / "work")
+    work_base = store.data_root / "work" / scope if scope else (store.data_root / "work")
+    work_root = ensure_private_dir(work_base)
     base_dir = work_root / f"probe-{new_id()}"
     try:
-        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True)
+        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, scope=scope)
         exit_code, output = _run_shell_cmd(cmd, base_dir, timeout)
         return {
             "baseline_reproduced": exit_code != 0,

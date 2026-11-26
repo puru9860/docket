@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
 # Unified Stop-hook wake wrapper for Docket V2.
-# Only CLI exit code 3 triggers exit 2 (harness wake); exit 0 stays quiet.
+# Reads harness JSON on stdin, resolves project + session via hook-resolve,
+# and watches for eligible unpicked events (CLI exit 3 -> hook exit 2).
 set -u
 
 START="${CLAUDE_PROJECT_DIR:-$PWD}"
 START="$(cd "$START" 2>/dev/null && pwd -P)" || exit 0
-ROOT="$START"
-while [ ! -d "$ROOT/.docket/v2" ] && [ "$ROOT" != / ]; do
-  ROOT="${ROOT%/*}"
-  [ -n "$ROOT" ] || ROOT=/
-done
-[ -d "$ROOT/.docket/v2" ] || exit 0
-
 DOCKET="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/docket"
-ERR="$(mktemp "${TMPDIR:-/tmp}/docket-wake.XXXXXX" 2>/dev/null)" || ERR="$ROOT/.docket/v2/.wake.$$"
+
+PAYLOAD=""
+if [ ! -t 0 ]; then
+  PAYLOAD="$(cat)"
+fi
+
+ERR="$(mktemp "${TMPDIR:-/tmp}/docket-wake.XXXXXX" 2>/dev/null)" || ERR="/tmp/docket-wake.$$"
 trap 'rm -f "$ERR"' EXIT
 
-args=(watch --project "$ROOT" --timeout "${DOCKET_WATCH_TIMEOUT:-1}")
-[ -n "${DOCKET_WORKFLOW_KIND:-}" ] && args+=(--workflow-kind "$DOCKET_WORKFLOW_KIND")
-[ -n "${DOCKET_WORKFLOW_ID:-}" ] && args+=(--workflow-id "$DOCKET_WORKFLOW_ID")
-[ -n "${DOCKET_ROLE:-}" ] && args+=(--target-role "$DOCKET_ROLE")
-[ -n "${DOCKET_AFTER_EVENT:-}" ] && args+=(--after "$DOCKET_AFTER_EVENT")
+resolved="$(printf '%s' "$PAYLOAD" | python3 "$DOCKET" hook-resolve --cwd "$START" 2>"$ERR")"
+res_code=$?
+if [ "$res_code" -ne 0 ]; then
+  cat "$ERR" >&2 || true
+  exit 1
+fi
+[ -n "$resolved" ] || exit 0
 
-out="$(python3 "$DOCKET" "${args[@]}" 2>"$ERR")"
+ROOT="${resolved%%$'\t'*}"
+SESSION_ID="${resolved#*$'\t'}"
+[ -n "$ROOT" ] && [ -n "$SESSION_ID" ] || exit 0
+
+out="$(python3 "$DOCKET" watch --project "$ROOT" --session-id "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" 2>"$ERR")"
 code=$?
 case "$code" in
   3)

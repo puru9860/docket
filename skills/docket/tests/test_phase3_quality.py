@@ -250,7 +250,8 @@ class Phase3QualityTests(unittest.TestCase):
         self.assertIn("codex", cat["harnesses"])
         self.assertIn("gpt-6.2-sol", cat["models"])
         summary = render_catalog_summary(self.cfg_dir)
-        self.assertIn("no --yolo", summary)
+        self.assertNotIn("--yolo", summary)
+        self.assertIn("codex", summary)
         self.assertIn("gpt-6.2-sol", summary)
         self.assertLessEqual(len(summary.splitlines()), 12)
 

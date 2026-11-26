@@ -1,21 +1,255 @@
-"""Stop-hook wake watching, generation-bound pickup receipts, and docket doctor."""
+"""Stop-hook stdin routing, pickup-aware wakes, generation receipts, and docket doctor."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
 
 from .catalog import detect_environment
-from .common import new_id, utc_now
+from .common import atomic_write_bytes, ensure_private_dir, new_id, utc_now
 from .errors import ConflictError, NotFoundError
+from .feedback import resolve_state_dir
 from .storage import DocketStore
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "hooks"
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
+
+
+def hook_roots_dir(state_dir: Path | str | None = None) -> Path:
+    return resolve_state_dir(state_dir) / "hook-roots"
+
+
+def _workflow_is_active(
+    conn: sqlite3.Connection, workflow_kind: str, workflow_id: str
+) -> bool:
+    if workflow_kind == "run":
+        row = conn.execute(
+            "SELECT status FROM runs WHERE run_id = ?", (workflow_id,)
+        ).fetchone()
+        return row is not None and row["status"] == "active"
+    if workflow_kind == "discuss":
+        row = conn.execute(
+            "SELECT status FROM conversations WHERE conversation_id = ?", (workflow_id,)
+        ).fetchone()
+        return row is not None and row["status"] == "open"
+    if workflow_kind == "spawn":
+        row = conn.execute(
+            "SELECT 1 FROM spawns WHERE batch_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            (workflow_id,),
+        ).fetchone()
+        return row is not None
+    return False
+
+
+def _session_workflow(
+    conn: sqlite3.Connection, ses: sqlite3.Row
+) -> tuple[str, str, set[str], bool]:
+    kind = str(ses["workflow_kind"])
+    wid = str(ses["workflow_id"])
+    targets = {str(ses["role"]), str(ses["agent_name"])}
+    if kind == "spawn":
+        sp = conn.execute(
+            "SELECT batch_id, status FROM spawns WHERE spawn_id = ?", (wid,)
+        ).fetchone()
+        if sp is None or sp["status"] not in {"queued", "running"}:
+            return (kind, wid, targets, False)
+        wid = str(sp["batch_id"])
+    active = _workflow_is_active(conn, kind, wid)
+    return (kind, wid, targets, active)
+
+
+def register_session_hook(
+    store: DocketStore,
+    *,
+    session_id: str,
+    harness_session_ref: str | None = None,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Bind a Docket session (and optional native harness session ref) for Stop-hook routing."""
+    clean_ref = (harness_session_ref or "").strip() or None
+    now = utc_now()
+    with store.write_tx() as conn:
+        ses = conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if ses is None:
+            raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
+        if clean_ref:
+            conn.execute(
+                "UPDATE sessions SET harness_session_ref = ?, updated_at = ? WHERE session_id = ?",
+                (clean_ref, now, session_id),
+            )
+            ses = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            assert ses is not None
+        kind, wid, _, _ = _session_workflow(conn, ses)
+        role = str(ses["role"])
+        agent_name = str(ses["agent_name"])
+        effective_ref = str(ses["harness_session_ref"] or "").strip() or None
+
+    record = {
+        "project_root": str(store.project_root),
+        "session_id": session_id,
+        "harness_session_ref": effective_ref,
+        "workflow_kind": kind,
+        "workflow_id": wid,
+        "role": role,
+        "agent_name": agent_name,
+        "updated_at": now,
+    }
+    roots = ensure_private_dir(hook_roots_dir(state_dir))
+    encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    keys = [session_id]
+    if effective_ref:
+        keys.append(effective_ref)
+    for key in keys:
+        if _SAFE_REF_RE.fullmatch(key):
+            safe_name = key.replace("/", "_")
+            atomic_write_bytes(roots / f"{safe_name}.json", encoded, mode=0o600)
+
+    return record
+
+
+def _find_project_root(start: Path) -> Path | None:
+    cur = start.resolve()
+    while True:
+        if (cur / ".docket" / "v2" / "state.db").is_file():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _active_session_info(project_root: Path, session_id: str) -> dict[str, Any] | None:
+    db_file = project_root / ".docket" / "v2" / "state.db"
+    if not db_file.is_file():
+        return None
+    store = DocketStore(project_root)
+    with store.read_tx() as conn:
+        ses = conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if ses is None or ses["status"] in {"retired", "closed"}:
+            return None
+        kind, wid, _, active = _session_workflow(conn, ses)
+        if not active:
+            return None
+        return {
+            "project_root": str(project_root),
+            "session_id": str(ses["session_id"]),
+            "workflow_kind": kind,
+            "workflow_id": wid,
+            "role": str(ses["role"]),
+            "agent_name": str(ses["agent_name"]),
+        }
+
+
+def resolve_hook_target(
+    stdin_text: str,
+    *,
+    cwd: Path | str,
+    env: dict[str, str] | None = None,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve active (project_root, session_id) from Stop-hook JSON stdin, hook-roots, or cwd."""
+    env_map = env if env is not None else os.environ
+    payload: dict[str, Any] = {}
+    if (stdin_text or "").strip():
+        try:
+            parsed = json.loads(stdin_text)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = {}
+
+    candidate_refs: list[str] = []
+    for k in ("session_id", "thread_id", "conversation_id", "sessionId", "conversationId"):
+        val = str(payload.get(k) or "").strip()
+        if val and val not in candidate_refs:
+            candidate_refs.append(val)
+    for ek in (
+        "DOCKET_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ):
+        val = str(env_map.get(ek) or "").strip()
+        if val and val not in candidate_refs:
+            candidate_refs.append(val)
+
+    roots = hook_roots_dir(state_dir)
+    if roots.is_dir():
+        for ref in candidate_refs:
+            if not _SAFE_REF_RE.fullmatch(ref):
+                continue
+            mapping = roots / f"{ref}.json"
+            if not mapping.is_file():
+                continue
+            try:
+                rec = json.loads(mapping.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            p_root = Path(str(rec.get("project_root") or "")).resolve()
+            ses_id = str(rec.get("session_id") or "").strip()
+            if ses_id:
+                hit = _active_session_info(p_root, ses_id)
+                if hit is not None:
+                    return hit
+
+    # Fallback: walk workspacePaths[0] or cwd for local .docket/v2/state.db.
+    start_path = Path(cwd).resolve()
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+        ws_candidate = Path(ws_paths[0])
+        if ws_candidate.is_dir():
+            start_path = ws_candidate.resolve()
+
+    project_root = _find_project_root(start_path)
+    if project_root is None:
+        return None
+    store = DocketStore(project_root)
+
+    with store.read_tx() as conn:
+        for ref in candidate_refs:
+            row = conn.execute(
+                """
+                SELECT session_id FROM sessions
+                WHERE (session_id = ? OR harness_session_ref = ?)
+                  AND status NOT IN ('retired', 'closed')
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (ref, ref),
+            ).fetchone()
+            if row is not None:
+                hit = _active_session_info(project_root, str(row["session_id"]))
+                if hit is not None:
+                    return hit
+
+        env_role = str(env_map.get("DOCKET_ROLE") or "").strip()
+        if env_role and not candidate_refs:
+            rows = conn.execute(
+                """
+                SELECT session_id FROM sessions
+                WHERE role = ? AND status NOT IN ('retired', 'closed')
+                ORDER BY created_at DESC
+                """,
+                (env_role,),
+            ).fetchall()
+            for r in rows:
+                hit = _active_session_info(project_root, str(r["session_id"]))
+                if hit is not None:
+                    return hit
+
+    return None
 
 
 def watch_for_wake(
@@ -29,30 +263,120 @@ def watch_for_wake(
     timeout: float = 1.0,
     poll_interval: float = 0.05,
 ) -> tuple[int, dict[str, Any]]:
-    """Wait up to timeout seconds for a matching actionable event; exit 3 on wake, 0 otherwise."""
+    """Wait up to timeout for an active, unpicked matching event; exit 3 on wake, 0 otherwise."""
     deadline = time.monotonic() + max(0.0, float(timeout))
     cursor = int(after_event_id)
 
     while True:
-        events = store.read_events(
-            after_event_id=cursor,
-            workflow_kind=workflow_kind,
-            workflow_id=workflow_id,
-            limit=50,
-        )
-        for ev in events:
-            cursor = max(cursor, int(ev["event_id"]))
-            if target_role is not None and ev.get("target_role") != target_role:
-                continue
+        with store.read_tx() as conn:
+            ses_row: sqlite3.Row | None = None
+            eligible_targets: set[str] | None = None
+            eff_kind = workflow_kind
+            eff_id = workflow_id
+
+            if session_id is not None:
+                ses_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if ses_row is None or ses_row["status"] in {"retired", "closed"}:
+                    return 0, {"wake": False, "exit_code": 0, "reason": "session_inactive"}
+                eff_kind, eff_id, eligible_targets, is_active = _session_workflow(conn, ses_row)
+                if not is_active:
+                    return 0, {"wake": False, "exit_code": 0, "reason": "workflow_inactive"}
+
+            clauses = ["event_id > ?"]
+            params: list[Any] = [cursor]
+            if eff_kind is not None:
+                clauses.append("workflow_kind = ?")
+                params.append(eff_kind)
+            if eff_id is not None:
+                clauses.append("workflow_id = ?")
+                params.append(eff_id)
+            sql = (
+                "SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type, "
+                "target_role, payload_json, created_at FROM events "
+                f"WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 50"
+            )
+            ev_rows = conn.execute(sql, params).fetchall()
+
+            matched_ev: dict[str, Any] | None = None
+            existing_dlv_id: str | None = None
+            ses_gen = int(ses_row["generation"]) if ses_row is not None else 1
+
+            for row in ev_rows:
+                ev_id = int(row["event_id"])
+                cursor = max(cursor, ev_id)
+                t_role = row["target_role"]
+                if session_id is not None and eligible_targets is not None:
+                    if t_role is not None and t_role not in eligible_targets:
+                        continue
+                    dlv = conn.execute(
+                        """
+                        SELECT delivery_id, status FROM deliveries
+                        WHERE event_id = ? AND session_id = ? AND generation = ?
+                        ORDER BY created_at DESC LIMIT 1
+                        """,
+                        (ev_id, session_id, ses_gen),
+                    ).fetchone()
+                    if dlv is not None and dlv["status"] == "picked_up":
+                        continue
+                    if dlv is not None:
+                        existing_dlv_id = str(dlv["delivery_id"])
+                else:
+                    if not _workflow_is_active(conn, str(row["workflow_kind"]), str(row["workflow_id"])):
+                        continue
+                    if target_role is not None and t_role != target_role:
+                        continue
+
+                matched_ev = {
+                    "event_id": ev_id,
+                    "workflow_kind": row["workflow_kind"],
+                    "workflow_id": row["workflow_id"],
+                    "milestone_id": row["milestone_id"],
+                    "event_type": row["event_type"],
+                    "target_role": t_role,
+                    "payload": json.loads(row["payload_json"]),
+                    "created_at": row["created_at"],
+                }
+                break
+
+        if matched_ev is not None:
+            dlv_id = existing_dlv_id
+            if session_id is not None and dlv_id is None:
+                banner_tmp = (
+                    f"[docket wake] {matched_ev['event_type']} "
+                    f"({matched_ev['workflow_kind']}:{matched_ev['workflow_id']} event={matched_ev['event_id']})"
+                )
+                sha = store.put_blob(banner_tmp)
+                dlv_id = new_id("dlv")
+                now = utc_now()
+                with store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO deliveries (
+                            delivery_id, event_id, session_id, generation, payload_blob_sha256,
+                            method, status, attempt, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'stop_hook', 'sent', 1, ?, ?)
+                        """,
+                        (dlv_id, matched_ev["event_id"], session_id, ses_gen, sha, now, now),
+                    )
+            ack_hint = (
+                f" | ack: docket ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
+                if (session_id and dlv_id)
+                else ""
+            )
             banner = (
-                f"[docket wake] {ev['event_type']} "
-                f"({ev['workflow_kind']}:{ev['workflow_id']} event={ev['event_id']})"
+                f"[docket wake] {matched_ev['event_type']} "
+                f"({matched_ev['workflow_kind']}:{matched_ev['workflow_id']} event={matched_ev['event_id']})"
+                f"{ack_hint}"
             )
             return 3, {
                 "wake": True,
                 "exit_code": 3,
-                "event": ev,
+                "event": matched_ev,
                 "session_id": session_id,
+                "delivery_id": dlv_id,
+                "generation": ses_gen if session_id else None,
                 "banner": banner,
             }
 
@@ -122,13 +446,143 @@ def ack_pickup(
     return store.run_idempotent(request_id, "delivery.ack", caller, payload, op)
 
 
+def _run_hook_wrapper_test(temp_root: Path, wake_sh: Path, agy_sh: Path) -> dict[str, Any]:
+    proj = temp_root / "proj"
+    proj.mkdir()
+    outside = temp_root / "outside"
+    outside.mkdir()
+    state_dir = temp_root / "state"
+    cfg_dir = temp_root / "cfg"
+    tstore = DocketStore(proj)
+    tstore.init_db()
+
+    now = utc_now()
+    run_id = new_id("run")
+    ses_id = new_id("ses")
+    native_ref = "native-test-thread-1"
+    with tstore.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, title, goal, role_mode, authority_mode, status,
+                revision, created_at, updated_at
+            ) VALUES (?, 'WakeTest', 'Test hooks', '2-role', 'planner-proxy', 'active', 1, ?, ?)
+            """,
+            (run_id, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                session_id, workflow_kind, workflow_id, role, agent_name,
+                harness_session_ref, generation, status, created_at, updated_at
+            ) VALUES (?, 'run', ?, 'builder', 'b-test', ?, 2, 'active', ?, ?)
+            """,
+            (ses_id, run_id, native_ref, now, now),
+        )
+        ev_id = tstore.emit_event(conn, "run", run_id, "contract.frozen", target_role="builder")
+
+    register_session_hook(
+        tstore, session_id=ses_id, harness_session_ref=native_ref, state_dir=state_dir
+    )
+
+    env = dict(os.environ)
+    env["DOCKET_STATE_DIR"] = str(state_dir)
+    env["DOCKET_CONFIG_DIR"] = str(cfg_dir)
+    env["DOCKET_WATCH_TIMEOUT"] = "0.1"
+    env.setdefault("PYTHONPYCACHEPREFIX", str(temp_root / "pycache"))
+    stdin_payload = json.dumps({"session_id": native_ref})
+
+    # 1. Eligible event wakes wake.sh (exit 2) and agy-wake.sh (decision=continue)
+    p_wake1 = subprocess.run(
+        ["bash", str(wake_sh)],
+        cwd=str(outside),
+        env=env,
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    p_agy = subprocess.run(
+        ["bash", str(agy_sh)],
+        cwd=str(outside),
+        env=env,
+        input=json.dumps({"conversation_id": native_ref, "workspacePaths": [str(proj)]}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    agy_json = json.loads(p_agy.stdout or "{}")
+
+    with tstore.read_tx() as conn:
+        dlv = conn.execute(
+            "SELECT delivery_id FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = 2",
+            (ev_id, ses_id),
+        ).fetchone()
+    assert dlv is not None
+    dlv_id = str(dlv["delivery_id"])
+
+    # 2. Stale generation rejected; valid pickup succeeds
+    stale_rejected = False
+    try:
+        ack_pickup(tstore, delivery_id=dlv_id, session_id=ses_id, generation=1)
+    except ConflictError as exc:
+        stale_rejected = exc.code == "STALE_GENERATION"
+    ack_ok = ack_pickup(tstore, delivery_id=dlv_id, session_id=ses_id, generation=2)
+
+    # 3. Post-pickup Stop exits quietly (0)
+    p_after_ack = subprocess.run(
+        ["bash", str(wake_sh)],
+        cwd=str(outside),
+        env=env,
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    # 4. Finished run stays quiet even on a fresh unpicked event
+    with tstore.write_tx() as conn:
+        tstore.emit_event(conn, "run", run_id, "round.changes_requested", target_role="builder")
+        conn.execute("UPDATE runs SET status = 'completed' WHERE run_id = ?", (run_id,))
+
+    p_finished = subprocess.run(
+        ["bash", str(wake_sh)],
+        cwd=str(outside),
+        env=env,
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    passed = (
+        p_wake1.returncode == 2
+        and "[docket wake]" in p_wake1.stderr
+        and p_agy.returncode == 0
+        and agy_json.get("decision") == "continue"
+        and stale_rejected
+        and ack_ok["status"] == "picked_up"
+        and p_after_ack.returncode == 0
+        and p_finished.returncode == 0
+    )
+    return {
+        "passed": passed,
+        "wake_exit_code": p_wake1.returncode,
+        "agy_decision": agy_json.get("decision"),
+        "stale_generation_rejected": stale_rejected,
+        "pickup_status": ack_ok["status"],
+        "after_pickup_exit_code": p_after_ack.returncode,
+        "finished_run_exit_code": p_finished.returncode,
+    }
+
+
 def run_doctor(
     store: DocketStore,
     *,
     test_wake: bool = False,
     config_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Check runtime prerequisites, hook scripts, environment detection, and optional wake self-test."""
+    """Check runtime prerequisites, hook wrappers, environment detection, and optional wake self-test."""
     py_ok = sys.version_info >= (3, 11)
     wake_sh = HOOKS_DIR / "wake.sh"
     agy_sh = HOOKS_DIR / "agy-wake.sh"
@@ -151,51 +605,7 @@ def run_doctor(
     test_wake_result: dict[str, Any] | None = None
     if test_wake:
         with tempfile.TemporaryDirectory() as tmp:
-            tstore = DocketStore(Path(tmp))
-            tstore.init_db()
-            sha = tstore.put_blob("wake test payload")
-            ses_id = new_id("ses")
-            dlv_id = new_id("dlv")
-            now = utc_now()
-            with tstore.write_tx() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO sessions (
-                        session_id, workflow_kind, workflow_id, role, agent_name,
-                        generation, status, created_at, updated_at
-                    ) VALUES (?, 'run', 'R_TEST', 'builder', 'test-agent', 2, 'active', ?, ?)
-                    """,
-                    (ses_id, now, now),
-                )
-                ev_id = tstore.emit_event(
-                    conn, "run", "R_TEST", "contract.frozen", target_role="builder"
-                )
-                conn.execute(
-                    """
-                    INSERT INTO deliveries (
-                        delivery_id, event_id, session_id, generation, payload_blob_sha256,
-                        method, status, attempt, created_at, updated_at
-                    ) VALUES (?, ?, ?, 2, ?, 'test', 'sent', 1, ?, ?)
-                    """,
-                    (dlv_id, ev_id, ses_id, sha, now, now),
-                )
-
-            exit_code, wake_payload = watch_for_wake(
-                tstore, after_event_id=0, workflow_kind="run", workflow_id="R_TEST", target_role="builder", timeout=0.2
-            )
-            stale_rejected = False
-            try:
-                ack_pickup(tstore, delivery_id=dlv_id, session_id=ses_id, generation=1)
-            except ConflictError as exc:
-                stale_rejected = exc.code == "STALE_GENERATION"
-            ack_ok = ack_pickup(tstore, delivery_id=dlv_id, session_id=ses_id, generation=2)
-            test_wake_result = {
-                "passed": exit_code == 3 and stale_rejected and ack_ok["status"] == "picked_up",
-                "watch_exit_code": exit_code,
-                "stale_generation_rejected": stale_rejected,
-                "pickup_status": ack_ok["status"],
-                "banner": wake_payload.get("banner"),
-            }
+            test_wake_result = _run_hook_wrapper_test(Path(tmp), wake_sh, agy_sh)
 
     all_ok = (
         py_ok

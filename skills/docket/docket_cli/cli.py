@@ -39,8 +39,8 @@ from .prompts import (
     render_reviewer_prompt,
 )
 from .storage import DocketStore
-from .usage import parse_transcript_usage, record_usage_feedback, sync_skill
-from .wakes import ack_pickup, run_doctor, watch_for_wake
+from .usage import collect_run_usage, parse_transcript_usage, record_usage_feedback, sync_skill
+from .wakes import ack_pickup, register_session_hook, resolve_hook_target, run_doctor, watch_for_wake
 
 
 def _load_json_input(raw: str | None, *, default: Any = None) -> Any:
@@ -485,9 +485,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cond.add_argument("--poll-interval", type=float, default=0.2)
     p_cond.add_argument("--timeout", type=float)
 
-    p_use = sub.add_parser("usage", parents=[common], help="Read transcript token usage and optionally record")
-    p_use.add_argument("--harness", required=True)
-    p_use.add_argument("--transcript", required=True)
+    p_use = sub.add_parser("usage", parents=[common], help="Read or auto-discover transcript token usage")
+    p_use.add_argument("--harness")
+    p_use.add_argument("--transcript")
     p_use.add_argument("--record", action="store_true")
     p_use.add_argument("--run-id", default="")
     p_use.add_argument("--role", default="")
@@ -495,6 +495,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", parents=[common], help="Dry-run or apply explicit skill sync")
     p_sync.add_argument("--target", required=True)
     p_sync.add_argument("--apply", action="store_true")
+
+    p_hr = sub.add_parser("hook-resolve", parents=[common], help="Resolve active project + session from stdin hook payload")
+    p_hr.add_argument("--cwd", default=".")
+
+    p_ses = sub.add_parser("session", parents=[common], help="Manage hook registration for live sessions")
+    ses_sub = p_ses.add_subparsers(dest="subcmd", required=True)
+    p_sreg = ses_sub.add_parser("register", parents=[common])
+    p_sreg.add_argument("--session-id", required=True)
+    p_sreg.add_argument("--harness-session-ref")
 
     return parser
 
@@ -963,7 +972,12 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         return run_doctor(store, test_wake=args.test_wake, config_dir=resolve_config_dir())
 
     if args.cmd == "conduct":
-        conductor = Conductor(store, HerdrClient(store.project_root))
+        conductor = Conductor(
+            store,
+            HerdrClient(store.project_root),
+            config_dir=resolve_config_dir(),
+            state_dir=resolve_state_dir(),
+        )
         if args.once:
             return conductor.step(after_event_id=args.after)
         return conductor.run_loop(
@@ -974,6 +988,18 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         )
 
     if args.cmd == "usage":
+        if args.run_id and not args.transcript:
+            return collect_run_usage(
+                store,
+                args.run_id,
+                record=args.record,
+                state_dir=resolve_state_dir(),
+            )
+        if not args.harness or not args.transcript:
+            raise ValidationError(
+                "INVALID_USAGE_ARGS",
+                "Specify --run-id for auto-discovery, or both --harness and --transcript.",
+            )
         usage = parse_transcript_usage(args.harness, args.transcript)
         if args.record:
             rec = record_usage_feedback(
@@ -990,6 +1016,25 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         skill_src = Path(__file__).resolve().parent.parent
         return sync_skill(skill_src, args.target, apply=args.apply)
 
+    if args.cmd == "hook-resolve":
+        stdin_text = "" if sys.stdin.isatty() else sys.stdin.read()
+        target = resolve_hook_target(
+            stdin_text, cwd=args.cwd, state_dir=resolve_state_dir()
+        )
+        if getattr(args, "as_json", False):
+            return target or {}
+        if target is None:
+            return {"__raw_text__": ""}
+        return {"__raw_text__": f"{target['project_root']}\t{target['session_id']}\n"}
+
+    if args.cmd == "session" and args.subcmd == "register":
+        return register_session_hook(
+            store,
+            session_id=args.session_id,
+            harness_session_ref=args.harness_session_ref,
+            state_dir=resolve_state_dir(),
+        )
+
     parser.error(f"Unknown command: {args.cmd}")
     raise AssertionError("unreachable")
 
@@ -1002,6 +1047,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         payload = _dispatch(args, parser)
         exit_code = 0
+        if isinstance(payload, dict) and "__raw_text__" in payload and not as_json:
+            sys.stdout.write(str(payload["__raw_text__"]))
+            return 0
         if isinstance(payload, dict) and "__exit_code__" in payload:
             exit_code = int(payload.pop("__exit_code__"))
         if args.cmd == "watch" and not as_json:

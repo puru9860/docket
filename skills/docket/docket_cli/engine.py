@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from .auth import authorize
-from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, sha256_json, utc_now
+from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, sha256_bytes, sha256_json, utc_now
 from .errors import ConflictError, NotFoundError, ValidationError
 from .evidence import capture_tree, diff_trees, export_checkout, inspect_repo
 from .gates import probe_baseline, run_fix_fail_before_gate, run_verify_commands
@@ -1016,22 +1016,26 @@ class DocketEngine:
         expected_revision: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        request_payload = {
+            "run_id": run_id,
+            "milestone_ref": milestone_ref,
+            "user_instruction": user_instruction,
+            "answers": answers or {},
+            "expected_revision": expected_revision,
+        }
+        cached = self.store.lookup_operation(request_id, "contract.freeze", caller, request_payload)
+        if cached is not None:
+            return cached
+
         baseline_capture: dict[str, Any] | None = None
         with self.store.read_tx() as conn:
             run_row_r = self._get_run(conn, run_id)
             self._get_milestone(conn, run_id, milestone_ref)
             repo_root = run_row_r["repo_root"]
         if repo_root:
-            baseline_capture = capture_tree(self.store, repo_root)
+            baseline_capture = capture_tree(self.store, repo_root, scope=run_id)
 
-        payload = {
-            "run_id": run_id,
-            "milestone_ref": milestone_ref,
-            "user_instruction": user_instruction,
-            "answers": answers or {},
-            "baseline_tree": baseline_capture["tree_sha"] if baseline_capture else None,
-            "expected_revision": expected_revision,
-        }
+        payload = request_payload
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             run_row = self._get_run(conn, run_id)
@@ -1325,7 +1329,35 @@ class DocketEngine:
         if verify_status not in VERIFY_STATUSES:
             raise ValidationError("INVALID_VERIFY_STATUS", f"Invalid verify_status {verify_status!r}.")
 
-        if not blocked and (capture_git or run_verify or fix_check_cmds):
+        raw_norm_paths = [
+            _normalize_path(str(p)) for p in (changed_paths or []) if _normalize_path(str(p))
+        ]
+        request_payload = {
+            "run_id": run_id,
+            "milestone_ref": milestone_ref,
+            "summary": summary.strip(),
+            "blocked": bool(blocked),
+            "candidate_tree": candidate_tree,
+            "diff_sha256": sha256_bytes(diff_text.encode("utf-8")) if diff_text is not None else None,
+            "changed_paths": raw_norm_paths,
+            "verify_status": verify_status,
+            "verify_log_sha256": (
+                sha256_bytes(verify_log_text.encode("utf-8")) if verify_log_text is not None else None
+            ),
+            "fix_gate": fix_gate,
+            "capture_git": bool(capture_git),
+            "run_verify": bool(run_verify),
+            "fix_check_cmds": dict(sorted((fix_check_cmds or {}).items())),
+            "expected_revision": expected_revision,
+        }
+        cached = self.store.lookup_operation(request_id, "round.submit", caller, request_payload)
+        if cached is not None:
+            return cached
+
+        observed_revision: int | None = None
+        observed_contract_id: str | None = None
+
+        if not blocked:
             with self.store.read_tx() as conn:
                 run_row_r = self._get_run(conn, run_id)
                 ms_row_r = self._get_milestone(conn, run_id, milestone_ref)
@@ -1335,6 +1367,7 @@ class DocketEngine:
                     authority_mode=run_row_r["authority_mode"],
                     role_mode=run_row_r["role_mode"],
                 )
+                self._check_revision(ms_row_r, expected_revision, "Milestone")
                 if ms_row_r["status"] not in {"building", "changes_requested"}:
                     raise ConflictError(
                         "INVALID_MILESTONE_STATE",
@@ -1342,27 +1375,48 @@ class DocketEngine:
                     )
                 if not ms_row_r["frozen_contract_id"]:
                     raise ConflictError("NOT_FROZEN", "Milestone must be frozen before submitting.")
+                observed_revision = int(ms_row_r["revision"])
+                observed_contract_id = str(ms_row_r["frozen_contract_id"])
                 ctr_row_r = conn.execute(
                     "SELECT * FROM contracts WHERE contract_id = ?",
-                    (ms_row_r["frozen_contract_id"],),
+                    (observed_contract_id,),
                 ).fetchone()
                 crit_rows_r = conn.execute(
-                    "SELECT criterion_id, kind FROM criteria WHERE contract_id = ?",
-                    (ms_row_r["frozen_contract_id"],),
+                    "SELECT criterion_id, kind, boundary_check FROM criteria WHERE contract_id = ?",
+                    (observed_contract_id,),
                 ).fetchall()
                 repo_root_r = run_row_r["repo_root"]
                 baseline_tree_r = ms_row_r["baseline_tree"]
 
-            repo_info_r: dict[str, str] | None = inspect_repo(repo_root_r) if repo_root_r else None
+            fix_criteria = {
+                str(r["criterion_id"]): str(r["boundary_check"])
+                for r in crit_rows_r
+                if r["kind"] == "fix"
+            }
+            if fix_check_cmds:
+                for cid in fix_check_cmds:
+                    if cid not in fix_criteria:
+                        raise ValidationError(
+                            "INVALID_FIX_CRITERION",
+                            f"fix_check_cmds references {cid!r}, which is not a frozen 'fix' criterion.",
+                        )
+
+            need_git_ops = bool(capture_git or run_verify or fix_check_cmds or (repo_root_r and fix_criteria))
+            repo_info_r: dict[str, str] | None = (
+                inspect_repo(repo_root_r) if (repo_root_r and need_git_ops) else None
+            )
+
             if capture_git:
                 if not repo_info_r or not baseline_tree_r:
                     raise ConflictError(
                         "BASELINE_MISSING",
                         "capture_git requires run.repo_root and a captured milestone baseline_tree.",
                     )
-                cap = capture_tree(self.store, repo_info_r["path"])
+                cap = capture_tree(self.store, repo_info_r["path"], scope=run_id)
                 candidate_tree = str(cap["tree_sha"])
-                diff_res = diff_trees(self.store, repo_info_r, baseline_tree_r, candidate_tree)
+                diff_res = diff_trees(
+                    self.store, repo_info_r, baseline_tree_r, candidate_tree, scope=run_id
+                )
                 diff_text = diff_res["diff_text"]
                 changed_paths = diff_res["changed_paths"]
 
@@ -1370,9 +1424,19 @@ class DocketEngine:
                 assert ctr_row_r is not None
                 v_cmds = json.loads(ctr_row_r["verify_cmds_json"])
                 if candidate_tree and repo_info_r:
-                    work_dir = ensure_private_dir(self.store.data_root / "work") / f"ver-{new_id()}"
+                    work_dir = (
+                        ensure_private_dir(self.store.data_root / "work" / run_id)
+                        / f"ver-{new_id()}"
+                    )
                     try:
-                        export_checkout(self.store, repo_info_r, candidate_tree, work_dir, symlink_deps=True)
+                        export_checkout(
+                            self.store,
+                            repo_info_r,
+                            candidate_tree,
+                            work_dir,
+                            symlink_deps=True,
+                            scope=run_id,
+                        )
                         v_res = run_verify_commands(v_cmds, work_dir)
                     finally:
                         shutil.rmtree(work_dir, ignore_errors=True)
@@ -1388,21 +1452,25 @@ class DocketEngine:
                         details={"results": v_res["results"], "log_excerpt": verify_log_text[-1000:]},
                     )
 
+            effective_fix_checks: dict[str, str] = {}
+            if repo_root_r and fix_criteria:
+                effective_fix_checks.update(fix_criteria)
             if fix_check_cmds:
-                fix_ids = {r["criterion_id"] for r in crit_rows_r if r["kind"] == "fix"}
-                for cid in fix_check_cmds:
-                    if cid not in fix_ids:
-                        raise ValidationError(
-                            "INVALID_FIX_CRITERION",
-                            f"fix_check_cmds references {cid!r}, which is not a frozen 'fix' criterion.",
-                        )
+                effective_fix_checks.update(fix_check_cmds)
+
+            if effective_fix_checks:
                 if not repo_info_r or not baseline_tree_r or not candidate_tree:
-                    raise ConflictError(
-                        "GIT_EVIDENCE_REQUIRED",
-                        "fix_check_cmds requires repo_root, baseline_tree, and candidate_tree.",
+                    raise ValidationError(
+                        "FIX_EVIDENCE_REQUIRED",
+                        "Fix criteria require Git capture (--capture-git or candidate_tree) against baseline_tree.",
                     )
                 fg = run_fix_fail_before_gate(
-                    self.store, repo_info_r, baseline_tree_r, candidate_tree, fix_check_cmds
+                    self.store,
+                    repo_info_r,
+                    baseline_tree_r,
+                    candidate_tree,
+                    effective_fix_checks,
+                    scope=run_id,
                 )
                 fix_gate = fg
                 if fg["overall"] != "passed":
@@ -1416,20 +1484,6 @@ class DocketEngine:
         diff_sha = self.store.put_blob(diff_text) if diff_text is not None else None
         log_sha = self.store.put_blob(verify_log_text) if verify_log_text is not None else None
         norm_paths = [_normalize_path(str(p)) for p in (changed_paths or []) if _normalize_path(str(p))]
-
-        payload = {
-            "run_id": run_id,
-            "milestone_ref": milestone_ref,
-            "summary": summary.strip(),
-            "blocked": bool(blocked),
-            "candidate_tree": candidate_tree,
-            "diff_blob_sha256": diff_sha,
-            "changed_paths": norm_paths,
-            "verify_status": verify_status,
-            "verify_log_blob_sha256": log_sha,
-            "fix_gate": fix_gate,
-            "expected_revision": expected_revision,
-        }
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             run_row = self._get_run(conn, run_id)
@@ -1448,6 +1502,20 @@ class DocketEngine:
                 )
             if not ms_row["frozen_contract_id"]:
                 raise ConflictError("NOT_FROZEN", "Milestone must be frozen before submitting.")
+            if observed_revision is not None and (
+                int(ms_row["revision"]) != observed_revision
+                or str(ms_row["frozen_contract_id"]) != observed_contract_id
+            ):
+                raise ConflictError(
+                    "CONCURRENT_CONTRACT_CHANGE",
+                    "Milestone revision or frozen contract changed while capture/verification ran; re-verify and resubmit.",
+                    details={
+                        "observed_revision": observed_revision,
+                        "current_revision": int(ms_row["revision"]),
+                        "observed_contract_id": observed_contract_id,
+                        "current_contract_id": str(ms_row["frozen_contract_id"]),
+                    },
+                )
 
             deps = json.loads(ms_row["depends_on_json"])
             for dep in deps:
@@ -1580,7 +1648,7 @@ class DocketEngine:
                 "event_id": event_id,
             }
 
-        return self.store.run_idempotent(request_id, "round.submit", caller, payload, op)
+        return self.store.run_idempotent(request_id, "round.submit", caller, request_payload, op)
 
     def decide_round(
         self,
@@ -1799,6 +1867,28 @@ class DocketEngine:
                     raise ValidationError(
                         "VERDICT_CONFLICT",
                         "Cannot approve when blocking defects or holding questions remain.",
+                    )
+                fix_ids = {cid for cid, cr in criteria_map.items() if cr["kind"] == "fix"}
+                fg_raw = rnd["fix_gate_json"]
+                fg_obj = json.loads(fg_raw) if fg_raw else None
+                if fix_ids and run_row["repo_root"]:
+                    passed_checks = {
+                        str(chk.get("criterion_id"))
+                        for chk in ((fg_obj or {}).get("checks") or [])
+                        if chk.get("status") == "passed"
+                    }
+                    missing = sorted(fix_ids - passed_checks)
+                    if not isinstance(fg_obj, dict) or fg_obj.get("overall") != "passed" or missing:
+                        raise ConflictError(
+                            "FIX_EVIDENCE_MISSING",
+                            "Cannot approve a Git-backed fix milestone without passing fail-before/pass-after evidence for every frozen fix criterion.",
+                            details={"missing_fix_criteria": missing, "fix_gate": fg_obj},
+                        )
+                elif isinstance(fg_obj, dict) and fg_obj.get("overall") not in {"passed", "skipped", None}:
+                    raise ConflictError(
+                        "FIX_EVIDENCE_MISSING",
+                        f"Cannot approve round with non-passing fix gate (overall={fg_obj.get('overall')!r}).",
+                        details={"fix_gate": fg_obj},
                     )
                 round_status = "approved"
                 ms_status = "approved"
@@ -3211,7 +3301,9 @@ class DocketEngine:
             if dest_dir is not None
             else (self.store.data_root / "checkouts" / run_id / f"{code}-r{rnd_num}-{which}")
         )
-        exported = export_checkout(self.store, repo_info, tree_sha, target, symlink_deps=symlink_deps)
+        exported = export_checkout(
+            self.store, repo_info, tree_sha, target, symlink_deps=symlink_deps, scope=run_id
+        )
         return {
             "run_id": run_id,
             "milestone_id": milestone_id,
@@ -3273,6 +3365,8 @@ class DocketEngine:
         if not repo_root or not baseline_tree:
             raise ConflictError("BASELINE_MISSING", "Milestone requires repo_root and baseline_tree.")
         repo_info = inspect_repo(repo_root)
-        res = probe_baseline(self.store, repo_info, baseline_tree, cmd.strip(), timeout=timeout)
+        res = probe_baseline(
+            self.store, repo_info, baseline_tree, cmd.strip(), timeout=timeout, scope=run_id
+        )
         res.update({"run_id": run_id, "milestone_id": str(ms_row["milestone_id"]), "baseline_tree": baseline_tree})
         return res

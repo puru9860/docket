@@ -581,6 +581,43 @@ class DocketStore:
                 details={"digest": digest},
             ) from exc
 
+    def lookup_operation(
+        self,
+        request_id: str | None,
+        command: str,
+        caller: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Look up a previously committed request_id outside write_tx before preflight/slow I/O."""
+        req_id = (request_id or "").strip()
+        if not req_id:
+            return None
+        payload_sha = sha256_json(payload)
+        with self.read_tx() as conn:
+            existing = conn.execute(
+                "SELECT command, caller, payload_sha256, response_json FROM operations WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+        if existing is None:
+            return None
+        if (
+            existing["command"] == command
+            and existing["caller"] == caller
+            and existing["payload_sha256"] == payload_sha
+        ):
+            return json.loads(existing["response_json"])
+        raise IdempotencyError(
+            "IDEMPOTENCY_CONFLICT",
+            f"request_id {req_id!r} already used for a different command, caller, or payload.",
+            details={
+                "request_id": req_id,
+                "recorded_command": existing["command"],
+                "recorded_caller": existing["caller"],
+                "command": command,
+                "caller": caller,
+            },
+        )
+
     def run_idempotent(
         self,
         request_id: str | None,

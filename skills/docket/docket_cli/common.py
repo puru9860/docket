@@ -82,25 +82,21 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def cleanup_run_workdirs(data_root: Path, run_id: str) -> dict[str, Any]:
-    """Remove temporary --checkout exports and stale work entries for run_id."""
+    """Remove temporary --checkout exports and run-scoped work directory for run_id only."""
     removed_checkout = False
     chk_dir = data_root / "checkouts" / run_id
     if chk_dir.exists():
         shutil.rmtree(chk_dir, ignore_errors=True)
         removed_checkout = True
 
-    work_dir = data_root / "work"
-    removed_work = 0
-    if work_dir.is_dir():
-        for entry in list(work_dir.iterdir()):
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                entry.unlink(missing_ok=True)
-            removed_work += 1
+    removed_work = False
+    run_work_dir = data_root / "work" / run_id
+    if run_work_dir.exists():
+        shutil.rmtree(run_work_dir, ignore_errors=True)
+        removed_work = True
 
     return {
         "run_id": run_id,
         "removed_checkout": removed_checkout,
-        "removed_work_entries": removed_work,
+        "removed_work": removed_work,
     }

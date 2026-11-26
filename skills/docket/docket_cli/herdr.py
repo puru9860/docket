@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Callable
 
-from .catalog import load_catalog
+from .catalog import load_catalog, resolve_config_dir
 from .common import new_id, utc_now
 from .errors import DocketError, NotFoundError
 from .storage import DocketStore
@@ -126,24 +126,36 @@ def build_launch_args(
     *,
     config_dir: Path | str | None = None,
 ) -> list[str]:
-    """Assemble safe interactive CLI flags from catalog.json without duplicating alias flags."""
+    """Assemble interactive CLI flags in the launcher; opencode gets --auto automatically."""
     clean_harness = (harness or "").strip().lower()
     cat = load_catalog(config_dir)
     h_cfg = cat["harnesses"].get(clean_harness) or {}
     raw_args = [str(a) for a in (h_cfg.get("launch_args") or [])]
 
+    if not raw_args:
+        cfg_file = resolve_config_dir(config_dir) / "config.json"
+        if cfg_file.is_file():
+            try:
+                cfg_obj = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_obj, dict):
+                    raw_args = [str(a) for a in (cfg_obj.get(f"{clean_harness}_launch_args") or [])]
+            except (OSError, ValueError):
+                pass
+
     quirks = h_cfg.get("alias_quirks") or {}
     if clean_harness == "codex" and quirks.get("already_passes_yolo", True):
         raw_args = [a for a in raw_args if a != "--yolo"]
+    elif clean_harness == "agy" and quirks.get("already_passes_skip_permissions", True):
+        raw_args = [a for a in raw_args if a != "--dangerously-skip-permissions"]
+    elif clean_harness == "opencode" and not quirks.get("already_passes_auto", False):
+        if "--auto" not in raw_args:
+            raw_args.insert(0, "--auto")
 
     if model and model.strip():
         clean_model = model.strip()
-        if clean_harness == "claude":
-            if "--model" not in raw_args:
-                raw_args.extend(["--model", clean_model])
-        else:
-            if "-m" not in raw_args and "--model" not in raw_args:
-                raw_args.extend(["-m", clean_model])
+        model_flag = "-m" if clean_harness == "codex" else "--model"
+        if model_flag not in raw_args and "-m" not in raw_args and "--model" not in raw_args:
+            raw_args.extend([model_flag, clean_model])
 
     return raw_args
 

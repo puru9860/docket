@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sqlite3
 import time
 from typing import Any
 
-from .common import utc_now
-from .herdr import HerdrClient, HerdrError, deliver_to_session
+from .common import sha256_bytes, utc_now
+from .herdr import HerdrClient, HerdrError, build_launch_args, deliver_to_session
 from .storage import DocketStore
+from .wakes import register_session_hook
 
 
 def _session_is_idle(agent_info: dict[str, Any]) -> bool:
@@ -24,40 +26,141 @@ def _session_is_busy(agent_info: dict[str, Any]) -> bool:
     return state in {"working", "busy", "running", "active"}
 
 
-class Conductor:
-    """Delivers events and nudges stalled idle panes across run, discuss, and spawn."""
+def _agent_field(agent_info: dict[str, Any], key: str) -> str:
+    agent = agent_info.get("agent") if isinstance(agent_info.get("agent"), dict) else agent_info
+    return str((agent or {}).get(key) or "").strip()
 
-    def __init__(self, store: DocketStore, herdr: HerdrClient) -> None:
+
+class Conductor:
+    """Auto-launches visible Herdr panes, delivers events, and nudges stalled idle panes."""
+
+    def __init__(
+        self,
+        store: DocketStore,
+        herdr: HerdrClient,
+        *,
+        config_dir: Path | str | None = None,
+        state_dir: Path | str | None = None,
+    ) -> None:
         self.store = store
         self.herdr = herdr
+        self.config_dir = Path(config_dir).resolve() if config_dir is not None else None
+        self.state_dir = Path(state_dir).resolve() if state_dir is not None else None
+
+    def _find_or_create_anchor_pane(self) -> str:
+        label = "docket-" + sha256_bytes(str(self.store.project_root).encode("utf-8"))[:10]
+        tabs = self.herdr.list_tabs()
+        existing = next((t for t in tabs if t.get("label") == label), None)
+        if existing:
+            tab_id = existing.get("tab_id")
+            panes = self.herdr.list_panes()
+            anchor = next((p.get("pane_id") for p in panes if p.get("tab_id") == tab_id), None)
+            if anchor:
+                return str(anchor)
+        created = self.herdr.create_tab(label, cwd=self.store.project_root)
+        root_pane = created.get("root_pane") if isinstance(created, dict) else None
+        if isinstance(root_pane, dict) and root_pane.get("pane_id"):
+            return str(root_pane["pane_id"])
+        raise HerdrError("HERDR_NO_ANCHOR_PANE", "Could not obtain anchor pane from herdr tab create.")
+
+    def ensure_session_pane(self, ses: sqlite3.Row) -> dict[str, Any]:
+        """Split a visible Herdr pane, start the interactive agent, and register hook routing."""
+        session_id = str(ses["session_id"])
+        agent_name = str(ses["agent_name"])
+        harness = str(ses["harness"] or "").strip()
+        model = str(ses["model"] or "").strip() or None
+        if not harness:
+            raise HerdrError("HARNESS_MISSING", f"Session {session_id!r} has no harness configured.")
+
+        anchor_pane = self._find_or_create_anchor_pane()
+        split_res = self.herdr.split_pane(
+            anchor_pane,
+            cwd=self.store.project_root,
+            env={
+                "DOCKET_PROJECT": str(self.store.project_root),
+                "DOCKET_SESSION_ID": session_id,
+                "DOCKET_ROLE": str(ses["role"]),
+            },
+        )
+        pane_obj = split_res.get("pane") if isinstance(split_res, dict) else None
+        pane_id = str((pane_obj or {}).get("pane_id") or "")
+        if not pane_id:
+            raise HerdrError("HERDR_SPLIT_FAILED", f"split_pane returned no pane_id for {session_id!r}.")
+
+        launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
+        self.herdr.start_agent(agent_name, harness, pane_id, launch_args=launch_args)
+
+        harness_ref: str | None = None
+        try:
+            agent_info = self.herdr.get_agent(agent_name)
+            harness_ref = _agent_field(agent_info, "agent_session") or None
+        except HerdrError:
+            harness_ref = None
+
+        now = utc_now()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET pane_id = ?, harness_session_ref = COALESCE(?, harness_session_ref),
+                    status = 'active', updated_at = ?
+                WHERE session_id = ?
+                """,
+                (pane_id, harness_ref, now, session_id),
+            )
+
+        register_session_hook(
+            self.store,
+            session_id=session_id,
+            harness_session_ref=harness_ref,
+            state_dir=self.state_dir,
+        )
+        return {
+            "session_id": session_id,
+            "agent_name": agent_name,
+            "pane_id": pane_id,
+            "harness": harness,
+            "model": model,
+            "harness_session_ref": harness_ref,
+        }
 
     def _matching_sessions(
-        self, conn: sqlite3.Connection, ev: dict[str, Any]
+        self, conn: sqlite3.Connection, ev: dict[str, Any], *, include_unlaunched: bool
     ) -> list[sqlite3.Row]:
         kind = ev["workflow_kind"]
         wid = ev["workflow_id"]
         target = ev.get("target_role")
+        pane_filter = (
+            ""
+            if include_unlaunched
+            else "AND s.pane_id IS NOT NULL AND s.pane_id != ''"
+        )
 
         if kind == "spawn":
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.*
                 FROM sessions s
                 JOIN spawns sp ON sp.session_id = s.session_id
                 WHERE sp.batch_id = ?
                   AND s.status IN ('pending', 'active', 'idle')
-                  AND s.pane_id IS NOT NULL AND s.pane_id != ''
+                  {pane_filter}
                 ORDER BY s.created_at
                 """,
                 (wid,),
             ).fetchall()
         else:
+            pane_filter_plain = (
+                ""
+                if include_unlaunched
+                else "AND pane_id IS NOT NULL AND pane_id != ''"
+            )
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM sessions
                 WHERE workflow_kind = ? AND workflow_id = ?
                   AND status IN ('pending', 'active', 'idle')
-                  AND pane_id IS NOT NULL AND pane_id != ''
+                  {pane_filter_plain}
                 ORDER BY generation DESC
                 """,
                 (kind, wid),
@@ -69,17 +172,18 @@ class Conductor:
             r for r in rows if r["role"] == target or r["agent_name"] == target
         ]
 
-    def step(self, *, after_event_id: int = 0) -> dict[str, Any]:
-        """Process one batch of events and nudge any unpicked idle panes."""
+    def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
+        """Auto-launch missing panes (when configured), deliver events, and nudge idle panes."""
         events = self.store.read_events(after_event_id=after_event_id, limit=200)
         cursor = int(after_event_id)
+        launched_out: list[dict[str, Any]] = []
         deliveries_out: list[dict[str, Any]] = []
         freshly_delivered_ids: set[str] = set()
 
         for ev in events:
             cursor = max(cursor, int(ev["event_id"]))
             with self.store.read_tx() as conn:
-                targets = self._matching_sessions(conn, ev)
+                targets = self._matching_sessions(conn, ev, include_unlaunched=auto_launch)
             if not targets:
                 continue
             payload_text = (
@@ -88,10 +192,18 @@ class Conductor:
                 f"payload={json.dumps(ev['payload'], sort_keys=True)}"
             )
             for ses in targets:
+                ses_id = str(ses["session_id"])
+                has_pane = bool(str(ses["pane_id"] or "").strip())
+                if not has_pane:
+                    if auto_launch and str(ses["harness"] or "").strip():
+                        launched_out.append(self.ensure_session_pane(ses))
+                    else:
+                        continue
+
                 with self.store.read_tx() as conn:
                     already = conn.execute(
                         "SELECT 1 FROM deliveries WHERE event_id = ? AND session_id = ? LIMIT 1",
-                        (int(ev["event_id"]), str(ses["session_id"])),
+                        (int(ev["event_id"]), ses_id),
                     ).fetchone()
                 if already is not None:
                     continue
@@ -99,7 +211,7 @@ class Conductor:
                     self.store,
                     self.herdr,
                     event_id=int(ev["event_id"]),
-                    session_id=str(ses["session_id"]),
+                    session_id=ses_id,
                     payload_text=payload_text,
                 )
                 deliveries_out.append(dlv)
@@ -170,6 +282,7 @@ class Conductor:
         return {
             "cursor": cursor,
             "events_seen": len(events),
+            "launched": launched_out,
             "deliveries": deliveries_out,
             "fallback_nudges": nudges_out,
         }
@@ -181,17 +294,20 @@ class Conductor:
         max_steps: int = 1,
         poll_interval: float = 0.2,
         timeout: float | None = None,
+        auto_launch: bool = True,
     ) -> dict[str, Any]:
         cursor = int(after_event_id)
         deadline = (time.monotonic() + timeout) if timeout is not None else None
+        all_launched: list[dict[str, Any]] = []
         all_deliveries: list[dict[str, Any]] = []
         all_nudges: list[dict[str, Any]] = []
         steps = 0
 
         while steps < max(1, int(max_steps)):
-            res = self.step(after_event_id=cursor)
+            res = self.step(after_event_id=cursor, auto_launch=auto_launch)
             steps += 1
             cursor = int(res["cursor"])
+            all_launched.extend(res["launched"])
             all_deliveries.extend(res["deliveries"])
             all_nudges.extend(res["fallback_nudges"])
             if steps >= max_steps:
@@ -203,6 +319,7 @@ class Conductor:
         return {
             "steps": steps,
             "cursor": cursor,
+            "launched": all_launched,
             "deliveries": all_deliveries,
             "fallback_nudges": all_nudges,
         }

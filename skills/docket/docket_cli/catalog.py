@@ -193,7 +193,13 @@ def detect_environment(
                     quirks["codex"] = {
                         "already_passes_yolo": True,
                         "source": str(rc),
-                        "note": "Do not pass --yolo on codex launch.",
+                        "note": "codex alias already supplies --yolo.",
+                    }
+                if name == "agy" and "--dangerously-skip-permissions" in target.split():
+                    quirks["agy"] = {
+                        "already_passes_skip_permissions": True,
+                        "source": str(rc),
+                        "note": "agy alias already supplies --dangerously-skip-permissions.",
                     }
 
     return {
@@ -206,17 +212,11 @@ def detect_environment(
 
 
 def render_catalog_summary(config_dir: Path | str | None = None) -> str:
-    """Return a concise <= 12-line summary of configured harnesses and models."""
+    """Return a concise <= 12-line capability summary (zero CLI flags or shell quirks)."""
     cat = load_catalog(config_dir)
     lines: list[str] = []
     for name in sorted(cat["harnesses"])[:5]:
-        h = cat["harnesses"][name]
-        quirk = ""
-        aq = h.get("alias_quirks") or {}
-        if aq.get("already_passes_yolo"):
-            quirk = " (no --yolo)"
-        stop_note = f", hook:{h['stop_hook_behavior']}" if h.get("stop_hook_behavior") else ""
-        lines.append(f"- harness {name}{quirk}{stop_note}")
+        lines.append(f"- harness: {name}")
     for mid in sorted(cat["models"])[:7]:
         m = cat["models"][mid]
         use = m.get("when_to_use") or ", ".join(m.get("capabilities") or [])

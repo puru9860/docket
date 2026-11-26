@@ -148,16 +148,23 @@ def private_git_env(
     return env
 
 
-def _work_index_path(store: DocketStore, prefix: str = "idx") -> Path:
-    work_dir = ensure_private_dir(store.data_root / "work")
+def _work_index_path(
+    store: DocketStore, prefix: str = "idx", *, scope: str | None = None
+) -> Path:
+    base = store.data_root / "work"
+    if scope:
+        base = base / scope
+    work_dir = ensure_private_dir(base)
     return work_dir / f"{prefix}-{new_id()}"
 
 
-def capture_tree(store: DocketStore, repo_root: Path | str) -> dict[str, Any]:
+def capture_tree(
+    store: DocketStore, repo_root: Path | str, *, scope: str | None = None
+) -> dict[str, Any]:
     """Capture the entire working tree into Docket's private object store cleanly."""
     repo_info = inspect_repo(repo_root)
     repo_path = Path(repo_info["path"])
-    index_path = _work_index_path(store, "cap")
+    index_path = _work_index_path(store, "cap", scope=scope)
     env = private_git_env(store, repo_info, index_path)
 
     try:
@@ -214,10 +221,12 @@ def diff_trees(
     repo_info: dict[str, str],
     baseline_tree: str,
     candidate_tree: str,
+    *,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Compute diff text and sorted changed paths between two private-store trees."""
     repo_path = Path(repo_info["path"])
-    index_path = _work_index_path(store, "diff")
+    index_path = _work_index_path(store, "diff", scope=scope)
     env = private_git_env(store, repo_info, index_path)
     try:
         r_diff = _run_git(
@@ -271,6 +280,7 @@ def export_checkout(
     dest_dir: Path,
     *,
     symlink_deps: bool = True,
+    scope: str | None = None,
 ) -> Path:
     """Materialize an isolated clean checkout of tree_sha into dest_dir."""
     repo_path = Path(repo_info["path"]).resolve()
@@ -283,7 +293,7 @@ def export_checkout(
     target.mkdir(parents=True, exist_ok=True)
     os.chmod(target, 0o700)
 
-    index_path = _work_index_path(store, "exp")
+    index_path = _work_index_path(store, "exp", scope=scope)
     env = private_git_env(store, repo_info, index_path)
     try:
         r_read = _run_git(repo_path, "read-tree", tree_sha, env=env)

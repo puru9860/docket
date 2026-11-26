@@ -11,24 +11,47 @@ Docket unifies three peer workflows on one `.docket/v2/state.db` SQLite WAL stor
 - **Discussions (`discuss`):** 2-party (`pair`) or 2-4 peer (`group`) visible debates with floor control and named dissent, standalone or embedded inside a run phase.
 - **Spawns (`spawn`):** 1-8 fresh context-isolated workers (`--max-parallel`, `--wake each|all`), standalone or read-only/isolated inside a run phase.
 
-## Key Commands
+## Invocation Path
+
+Inside the Docket repo, invoke `skills/docket/bin/docket`. Outside the repo when installed as a skill, invoke `~/.agents/skills/docket/bin/docket` (or add that `bin/` directory to `PATH` so `docket ...` resolves directly). Never run `pytest` or bare `import docket_cli` without `PYTHONPYCACHEPREFIX`.
+
+## Starting Workflows
 
 ```bash
-# Store & status
+# 0. Initialize store and verify runtime/hooks
 docket init --project . --json
-docket status --project . --json
 docket doctor --test-wake --json
 
-# Model/harness catalog & role feedback
-docket catalog show --summary --json
-docket catalog detect --json
-docket models --json
-docket help planner
+# 1. Start a coding run (2-role or 3-role)
+docket run create --project . --title "Fix auth race" --goal "..." --role-mode 2-role --repo-root . --json
+docket milestone add --run-id <run_id> --code M01 --title "..." --json
+docket plan draft --run-id <run_id> --milestone M01 --spec-json @contract.json --json
+docket plan freeze --run-id <run_id> --milestone M01 --user-instruction "User approved contract" --json
+docket submit --run-id <run_id> --milestone M01 --capture-git --run-verify --summary "..." --json
+docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --caller reviewer --json
+docket run finish --run-id <run_id> --json
 
-# Evidence & prompts
-docket prompt --run-id <id> --milestone M01 --role builder
-docket diff --run-id <id> --milestone M01
-docket checkout --run-id <id> --milestone M01 --which candidate
+# 2. Run a peer discussion (standalone or add --run-id / --milestone / --phase)
+docket discuss create --project . --topic "Design fork" --mode pair --participants-json @peers.json --json
+docket discuss post --conversation D01 --sender opus --kind proposal --body "..." --caller participant --json
+docket discuss conclude --conversation D01 --summary "..." --json
+
+# 3. Launch parallel subagents (standalone or add --run-id / --milestone / --phase)
+docket spawn create --project . --workers-json @workers.json --wake all --max-parallel 4 --json
+docket spawn complete --spawn S01 --summary "..." --caller spawn_worker --json
+docket spawn show --batch SB01 --json
 ```
 
-Keep runs clean: always use `skills/docket/bin/docket` and `tests/test.sh` so no `__pycache__` is created in skill directories. Update `~/.config/docket/catalog.json` via `docket catalog set-harness|set-model` only when explicitly instructed by the user.
+## Inspection, Catalog, & Usage
+
+```bash
+docket status --project . --json
+docket prompt --run-id <run_id> --milestone M01 --role builder
+docket diff --run-id <run_id> --milestone M01
+docket checkout --run-id <run_id> --milestone M01 --which candidate
+docket catalog show --summary --json
+docket usage --run-id <run_id> --record --json
+docket help planner
+```
+
+Keep launcher quirks out of prompts: the conductor/launcher manages harness CLI flags (`opencode --auto`, avoiding duplicate alias flags on `codex`/`agy`) automatically. Update `~/.config/docket/catalog.json` via `docket catalog set-harness|set-model` only when explicitly instructed by the user.
