@@ -2335,6 +2335,262 @@ class V2HardeningTests(unittest.TestCase):
         self.assertGreaterEqual(s_resumed["cursor"], ev_blk)
         self.assertTrue(any(d["agent_name"] == "planner" for d in s_resumed["deliveries"]))
 
+    def test_round6_signoff_fixes(self) -> None:
+        import threading
+        from docket_cli.common import CHECKOUT_NONCE_RELPATH, cleanup_run_workdirs
+
+        # R5-1: Inode reuse on managed checkout without matching secret nonce must be rejected!
+        proj_r6 = self.root / "proj_r6"
+        proj_r6.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj_r6, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj_r6, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj_r6, check=True)
+        (proj_r6 / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj_r6, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj_r6, check=True)
+
+        st6 = DocketStore(proj_r6)
+        st6.init_db()
+        eng6 = DocketEngine(st6)
+        run6 = eng6.create_run("planner", title="R6", goal="R6", role_mode="2-role")
+        repo_info = inspect_repo(proj_r6)
+        cap = capture_tree(st6, proj_r6, scope=run6["run_id"])
+        dest_dir = st6.data_root / "checkouts" / run6["run_id"] / "baseline"
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        export_checkout(
+            st6, repo_info, cap["tree_sha"], dest_dir, allow_managed_replace=True, scope=run6["run_id"]
+        )
+        orig_rec = st6.get_managed_checkout(run6["run_id"], "baseline")
+        assert orig_rec is not None
+        shutil.rmtree(dest_dir)
+        dest_dir.mkdir(parents=True)
+        (dest_dir / "keep.txt").write_text("do not delete", encoding="utf-8")
+        real_lstat = os.lstat
+
+        class FakeStat:
+            def __init__(self, real_st: os.stat_result, dev: int, ino: int) -> None:
+                self.st_mode = real_st.st_mode
+                self.st_dev = dev
+                self.st_ino = ino
+
+        def fake_lstat(path: object, *args: object, **kwargs: object) -> object:
+            res = real_lstat(path, *args, **kwargs)
+            if Path(path) == dest_dir:
+                return FakeStat(res, int(orig_rec["dev"]), int(orig_rec["ino"]))
+            return res
+
+        with mock.patch("docket_cli.common.os.lstat", side_effect=fake_lstat):
+            with self.assertRaises(ValidationError) as ctx_exp:
+                export_checkout(
+                    st6, repo_info, cap["tree_sha"], dest_dir, allow_managed_replace=True, scope=run6["run_id"]
+                )
+            self.assertEqual(ctx_exp.exception.code, "DEST_ALREADY_EXISTS")
+            clean_res = cleanup_run_workdirs(
+                st6.data_root, run6["run_id"], managed_records=st6.get_managed_checkouts(run6["run_id"])
+            )
+            self.assertTrue((dest_dir / "keep.txt").exists())
+            self.assertNotIn("baseline", clean_res["removed_managed_names"])
+
+            # Even with a crafted .docket/.checkout-owner.json carrying a wrong nonce, reject deletion.
+            (dest_dir / CHECKOUT_NONCE_RELPATH).parent.mkdir(parents=True, exist_ok=True)
+            (dest_dir / CHECKOUT_NONCE_RELPATH).write_text(
+                json.dumps({"docket_managed": True, "run_id": run6["run_id"], "name": "baseline", "nonce": "wrong"}),
+                encoding="utf-8",
+            )
+            clean_bad = cleanup_run_workdirs(
+                st6.data_root, run6["run_id"], managed_records=st6.get_managed_checkouts(run6["run_id"])
+            )
+            self.assertTrue((dest_dir / "keep.txt").exists())
+            self.assertNotIn("baseline", clean_bad["removed_managed_names"])
+
+        # R5-2: Held cursor does not bypass launch_pending / failed cap on later events!
+        proj_h = self.root / "proj_r6_hold"
+        proj_h.mkdir()
+        sth = DocketStore(proj_h)
+        sth.init_db()
+        engh = DocketEngine(sth)
+        rh = engh.create_run("planner", title="Hold", goal="Hold", role_mode="3-role")
+        engh.add_milestone("planner", rh["run_id"], code="M1", title="M1")
+        engh.add_milestone("planner", rh["run_id"], code="M2", title="M2")
+        engh.draft_contract("planner", rh["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        engh.freeze_contract("planner", rh["run_id"], "M1", user_instruction="Go")
+        engh.submit_round("builder", rh["run_id"], "M1", summary="Blocked", blocked=True)
+        engh.draft_contract("planner", rh["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        engh.freeze_contract("planner", rh["run_id"], "M2", user_instruction="Go2")
+        with sth.write_tx() as conn:
+            conn.execute("UPDATE sessions SET harness = 'claude' WHERE workflow_id = ? AND role = 'reviewer'", (rh["run_id"],))
+            ev_blk_h = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? AND event_type = 'round.blocked'", (rh["run_id"],)).fetchone()["event_id"]
+        split_fail_calls = 0
+
+        def fail_split_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal split_fail_calls
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": [{"tab_id": "t1", "label": "lbl"}]}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:p0"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                split_fail_calls += 1
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "herdr_split_fail", "message": "split boom"}}))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_h = Conductor(sth, HerdrClient(proj_h, runner=fail_split_runner), config_dir=self.root / "cfg_h", state_dir=self.root / "st_h", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        engh.submit_round("builder", rh["run_id"], "M2", summary="R1")
+        for _ in range(5):
+            r_h = cond_h.step(after_event_id=ev_blk_h - 1, auto_launch=True)
+            self.assertLess(r_h["cursor"], ev_blk_h)
+        self.assertEqual(split_fail_calls, 3)
+
+        # Sol parallel-fallback + planner-milestone-cursor + R5-6 2-role pane check
+        proj_p = self.root / "proj_r6_par"
+        proj_p.mkdir()
+        stp = DocketStore(proj_p)
+        stp.init_db()
+        engp = DocketEngine(stp)
+        rp = engp.create_run("planner", title="Par", goal="Par", role_mode="2-role")
+        engp.add_milestone("planner", rp["run_id"], code="M1", title="M1")
+        engp.draft_contract("planner", rp["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        # Register planner bound to M1 + verify 2-role alias sharing planner pane is not cleared when omitted from pane list
+        register_session_hook(stp, role="planner", run_id=rp["run_id"], milestone_ref="M1", pane_id="w1:pPLAN", harness_session_ref="nat-plan", state_dir=self.root / "st_par")
+        with stp.write_tx() as conn:
+            conn.execute("UPDATE sessions SET harness = 'claude' WHERE workflow_id = ? AND role = 'builder'", (rp["run_id"],))
+        engp.freeze_contract("planner", rp["run_id"], "M1", user_instruction="Go")
+
+        # Planner with milestone_id=M1 still receives run.ready_to_finish (milestone_id=None)
+        engp.submit_round("builder", rp["run_id"], "M1", summary="Ready")
+        engp.decide_round("reviewer", rp["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK")
+        with stp.write_tx() as conn:
+            ev_fin = stp.emit_event(conn, "run", rp["run_id"], "run.ready_to_finish", target_role="planner")
+            plan_ses = conn.execute("SELECT * FROM sessions WHERE workflow_id = ? AND role = 'planner'", (rp["run_id"],)).fetchone()
+            b_par = conn.execute("SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'builder'", (rp["run_id"],)).fetchone()
+            sha_par = stp.put_blob("wake")
+        with stp.read_tx() as conn:
+            matched_fin = cond_h.__class__(stp, cond_h.herdr)._matching_sessions(
+                conn,
+                {"event_id": ev_fin, "workflow_kind": "run", "workflow_id": rp["run_id"], "milestone_id": None, "event_type": "run.ready_to_finish", "target_role": "planner", "payload": {}},
+                include_unlaunched=False,
+            )
+            self.assertTrue(any(s["session_id"] == plan_ses["session_id"] for s in matched_fin))
+
+        # Test R5-6 + parallel fallback race cleanly on a fresh active spawn delivery
+        sb_par = CollabEngine(stp).create_spawn_batch("planner", workers=[{"worker_name": "wpar", "harness": "codex", "brief": "Work"}])
+        w_sid = sb_par["spawns"][0]["session_id"]
+        with stp.write_tx() as conn:
+            # Share planner's pane on builder alias -> pane list omission must NOT clear builder's pane_id
+            conn.execute("UPDATE sessions SET harness = 'claude', pane_id = 'w1:pPLAN' WHERE session_id = ?", (b_par["session_id"],))
+            ev_sp = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? ORDER BY event_id DESC LIMIT 1", (sb_par["batch_id"],)).fetchone()["event_id"]
+            conn.execute("UPDATE sessions SET pane_id = 'w1:pW', status = 'idle' WHERE session_id = ?", (w_sid,))
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES ('dlv_par1', ?, ?, 1, ?, 'stop_hook', 'sent', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (ev_sp, w_sid, sha_par),
+            )
+
+        with stp.read_tx() as conn:
+            b_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (b_par["session_id"],)).fetchone()
+        alias_splits: list[str] = []
+
+        def alias_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": []}}), "")
+            if args[:2] == ["pane", "split"]:
+                alias_splits.append("split")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w1:pNEW"}}}), "")
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_alias = Conductor(stp, HerdrClient(proj_p, runner=alias_runner), config_dir=self.root / "cfg_p", state_dir=self.root / "st_p")
+        cond_alias.ensure_session_pane(b_row)
+        self.assertEqual(alias_splits, [])
+        with stp.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = ?", (b_par["session_id"],)).fetchone()["pane_id"], "w1:pPLAN")
+
+        # Two parallel conductors racing at nudge_backoff_s=0.0 deliver prompt strictly ONCE!
+        prompt_calls = 0
+        prompt_lock = threading.Lock()
+        in_prompt = threading.Event()
+        rel_prompt = threading.Event()
+
+        def par_prompt_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal prompt_calls
+            args = argv[1:]
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w1:pW"}}}), "")
+            if args[:2] == ["agent", "prompt"]:
+                with prompt_lock:
+                    prompt_calls += 1
+                    first = prompt_calls == 1
+                if first:
+                    in_prompt.set()
+                    rel_prompt.wait(timeout=3.0)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_p1 = Conductor(stp, HerdrClient(proj_p, runner=par_prompt_runner), config_dir=self.root / "cfg_p", state_dir=self.root / "st_p", nudge_backoff_s=0.0)
+        cond_p2 = Conductor(stp, HerdrClient(proj_p, runner=par_prompt_runner), config_dir=self.root / "cfg_p", state_dir=self.root / "st_p", nudge_backoff_s=0.0)
+        tp1 = threading.Thread(target=lambda: cond_p1.step(after_event_id=ev_sp, auto_launch=True))
+        tp1.start()
+        self.assertTrue(in_prompt.wait(timeout=2.0))
+        cond_p2.step(after_event_id=ev_sp, auto_launch=True)
+        rel_prompt.set()
+        tp1.join(timeout=2.0)
+        self.assertEqual(prompt_calls, 1)
+
+        # R5-4: Reaper persists across fresh Conductor instances, surfaces REAP_FAILED, and handles empty pane list []
+        with stp.write_tx() as conn:
+            conn.execute("UPDATE sessions SET status = 'retired' WHERE session_id = ?", (w_sid,))
+            conn.execute("INSERT INTO sessions (session_id, workflow_kind, workflow_id, role, agent_name, pane_id, generation, status, created_at, updated_at) VALUES ('ses_empty_p', 'run', ?, 'builder', 'b_emp', 'w1:pEMPTY', 1, 'retired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (rp["run_id"],))
+
+        close_calls: dict[str, int] = {}
+
+        def reap_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["pane", "close"]:
+                pid = args[2]
+                close_calls[pid] = close_calls.get(pid, 0) + 1
+                if pid == "w1:pEMPTY":
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "internal_err", "message": "gone"}}))
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "close_busy", "message": "still shutting down"}}))
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": []}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        with stp.write_tx() as conn:
+            conn.execute("UPDATE sessions SET pane_id = NULL WHERE session_id = ?", (w_sid,))
+        # Empty pane list clears w1:pEMPTY
+        Conductor(stp, HerdrClient(proj_p, runner=reap_runner), nudge_backoff_s=0.0, max_nudge_attempts=2).step(after_event_id=ev_fin)
+        with stp.read_tx() as conn:
+            self.assertIsNone(conn.execute("SELECT pane_id FROM sessions WHERE session_id = 'ses_empty_p'").fetchone()["pane_id"])
+
+        # Non-empty live pane fails across separate Conductor instances, caps at max_nudge_attempts, and surfaces REAP_FAILED
+        with stp.write_tx() as conn:
+            conn.execute("INSERT INTO sessions (session_id, workflow_kind, workflow_id, role, agent_name, pane_id, generation, status, created_at, updated_at) VALUES ('ses_stuck_p', 'run', ?, 'builder', 'b_stuck', 'w1:pSTUCK', 1, 'retired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (rp["run_id"],))
+
+        def reap_stuck_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["pane", "close"]:
+                pid = args[2]
+                close_calls[pid] = close_calls.get(pid, 0) + 1
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "close_busy", "message": "stuck"}}))
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w1:pSTUCK"}]}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        r_reap1 = Conductor(stp, HerdrClient(proj_p, runner=reap_stuck_runner), nudge_backoff_s=0.0, max_nudge_attempts=2).step(after_event_id=ev_fin)
+        self.assertEqual(r_reap1["blocked"], [])
+        # Force backoff expiry in schema_meta so instant test runs attempt #2 on a new Conductor instance
+        raw_rs = json.loads(stp.get_meta("reap_state:w1:pSTUCK") or "{}")
+        raw_rs["next_retry_at"] = 0.0
+        stp.set_meta("reap_state:w1:pSTUCK", json.dumps(raw_rs))
+        r_reap2 = Conductor(stp, HerdrClient(proj_p, runner=reap_stuck_runner), nudge_backoff_s=0.0, max_nudge_attempts=2).step(after_event_id=ev_fin)
+        self.assertTrue(any(b.get("code") == "REAP_FAILED" and b.get("pane_id") == "w1:pSTUCK" for b in r_reap2["blocked"]))
+        r_reap3 = Conductor(stp, HerdrClient(proj_p, runner=reap_stuck_runner), nudge_backoff_s=0.0, max_nudge_attempts=2).step(after_event_id=ev_fin)
+        self.assertTrue(any(b.get("code") == "REAP_FAILED" and b.get("pane_id") == "w1:pSTUCK" for b in r_reap3["blocked"]))
+        self.assertEqual(close_calls.get("w1:pSTUCK"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

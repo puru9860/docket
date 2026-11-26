@@ -598,13 +598,21 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertTrue(bool(stat.S_IMODE((dst_skill / "bin" / "docket").stat().st_mode) & stat.S_IXUSR))
 
         # finish_run cleans temporary owned checkouts directory for run_id
+        from docket_cli.common import CHECKOUT_NONCE_RELPATH
+
         run = self.engine.create_run("planner", title="Cleanup", goal="Test cleanup")
         rid = run["run_id"]
         chk_dir = self.store.data_root / "checkouts" / rid / "M01-r1-candidate"
         chk_dir.mkdir(parents=True, exist_ok=True)
         (chk_dir / "file.txt").write_text("temp", encoding="utf-8")
+        marker = chk_dir / CHECKOUT_NONCE_RELPATH
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps({"docket_managed": True, "run_id": rid, "name": chk_dir.name, "nonce": "n1"}),
+            encoding="utf-8",
+        )
         st_chk = os.lstat(chk_dir)
-        self.store.register_managed_checkout(rid, chk_dir.name, st_chk.st_dev, st_chk.st_ino, "tree_t")
+        self.store.register_managed_checkout(rid, chk_dir.name, st_chk.st_dev, st_chk.st_ino, "tree_t", "n1")
 
         fin = self.engine.finish_run("planner", rid)
         self.assertTrue(fin["cleanup"]["removed_checkout"])

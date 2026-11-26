@@ -28,7 +28,7 @@ docket milestone add --run-id <run_id> --code M01 --title "..." --json
 docket plan draft --run-id <run_id> --milestone M01 --spec-json @contract.json --json
 docket plan freeze --run-id <run_id> --milestone M01 --user-instruction "User approved contract" --json
 docket submit --run-id <run_id> --milestone M01 --capture-git --run-verify --summary "..." --json
-docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --caller reviewer --json
+docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --evidence-sha256 <sha256> --expected-revision <rev> --caller reviewer --json
 docket run finish --run-id <run_id> --json
 
 # 2. Run a peer discussion (standalone or add --run-id / --milestone / --phase)

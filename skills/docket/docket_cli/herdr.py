@@ -209,6 +209,7 @@ def deliver_to_session(
     session_id: str,
     payload_text: str,
     method: str = "herdr_prompt",
+    max_attempts: int = 3,
 ) -> dict[str, Any]:
     """Write blob -> persist pending delivery -> prompt Herdr -> persist observed outcome."""
     with store.read_tx() as conn:
@@ -249,7 +250,11 @@ def deliver_to_session(
         if ins_cur.rowcount == 0:
             cur_st = str(row["status"])
             cur_method = str(row["method"] or "")
-            if cur_st in {"picked_up", "started", "pending"} or (cur_st == "sent" and cur_method != "stop_hook"):
+            if (
+                int(row["attempt"]) >= int(max_attempts)
+                or cur_st in {"picked_up", "started", "pending"}
+                or (cur_st == "sent" and cur_method != "stop_hook")
+            ):
                 return {
                     "delivery_id": delivery_id,
                     "event_id": event_id,

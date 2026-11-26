@@ -1146,11 +1146,11 @@ class DocketStore:
         }
 
     def register_managed_checkout(
-        self, run_id: str, name: str, dev: int, ino: int, tree_sha: str
+        self, run_id: str, name: str, dev: int, ino: int, tree_sha: str, nonce: str
     ) -> None:
-        """Record inode identity of a Docket-created managed checkout directory."""
+        """Record inode and random per-export nonce of a Docket-created managed checkout directory."""
         key = f"managed_checkout:{run_id}:{name}"
-        val = canonical_json({"dev": int(dev), "ino": int(ino), "tree_sha": tree_sha})
+        val = canonical_json({"dev": int(dev), "ino": int(ino), "tree_sha": tree_sha, "nonce": nonce})
         self.set_meta(key, val)
 
     def get_managed_checkout(self, run_id: str, name: str) -> dict[str, Any] | None:

@@ -6,11 +6,20 @@ import errno
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 from typing import Any
 
-from .common import ensure_private_dir, new_id, run_workdir_lock, utc_now
+from .common import (
+    CHECKOUT_NONCE_RELPATH,
+    atomic_write_bytes,
+    ensure_private_dir,
+    new_id,
+    run_workdir_lock,
+    utc_now,
+    verify_managed_checkout_identity,
+)
 from .errors import ConflictError, StorageError, ValidationError
 from .storage import DocketStore
 
@@ -612,17 +621,11 @@ def diff_trees(
 
 
 def _is_recorded_managed_checkout(store: DocketStore, run_id: str | None, target: Path) -> bool:
-    """Verify target is an existing directory matching Docket's stored dev/ino ownership record."""
-    if not run_id or not target.is_dir() or target.is_symlink():
+    """Verify target matches Docket's stored (dev, ino) AND per-export nonce identity."""
+    if not run_id:
         return False
     rec = store.get_managed_checkout(run_id, target.name)
-    if not rec:
-        return False
-    try:
-        st = os.lstat(target)
-    except OSError:
-        return False
-    return (st.st_dev, st.st_ino) == (int(rec.get("dev", -1)), int(rec.get("ino", -1)))
+    return verify_managed_checkout_identity(target, rec, expected_run_id=run_id)
 
 
 def export_checkout(
@@ -741,6 +744,21 @@ def export_checkout(
                             "RUN_NOT_ACTIVE",
                             f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
                         )
+                owner_nonce = secrets.token_hex(16)
+                marker_path = staging / CHECKOUT_NONCE_RELPATH
+                if marker_path.parent.is_symlink() or (marker_path.parent.exists() and not marker_path.parent.is_dir()):
+                    raise ValidationError(
+                        "INVALID_CHECKOUT_DEST",
+                        f"Export staging {marker_path.parent} has conflicting .docket entry.",
+                    )
+                ensure_private_dir(marker_path.parent)
+                atomic_write_bytes(
+                    marker_path,
+                    (
+                        f'{{"docket_managed":true,"run_id":"{scope}","name":"{target.name}","tree_sha":"{tree_sha}","nonce":"{owner_nonce}"}}\n'
+                    ).encode("utf-8"),
+                    mode=0o600,
+                )
                 if target.exists():
                     if not _is_recorded_managed_checkout(store, scope, target):
                         raise ValidationError(
@@ -751,7 +769,7 @@ def export_checkout(
                     os.replace(target, backup)
                 os.replace(staging, target)
                 st = os.lstat(target)
-                store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha)
+                store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha, owner_nonce)
             else:
                 try:
                     os.rename(staging, target)

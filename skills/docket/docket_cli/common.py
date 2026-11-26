@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any, Iterator
 VERSION = "2.0.0-dev"
 SCHEMA_VERSION = 3
 CHECKOUT_OWNER_FILE = ".docket-checkout-owner.json"
+CHECKOUT_NONCE_RELPATH = Path(".docket") / ".checkout-owner.json"
 
 
 def utc_now() -> str:
@@ -125,6 +127,45 @@ def run_workdir_lock(data_root: Path, run_id: str) -> Iterator[None]:
             os.close(fd)
 
 
+def verify_managed_checkout_identity(
+    target: Path,
+    rec: dict[str, Any] | None,
+    *,
+    expected_run_id: str | None = None,
+) -> bool:
+    """Verify target matches DB-recorded (dev, ino) AND non-symlink per-export nonce file."""
+    if not isinstance(rec, dict):
+        return False
+    expected_nonce = str(rec.get("nonce") or "").strip()
+    if not expected_nonce or target.is_symlink() or not target.is_dir():
+        return False
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return False
+    if (st.st_dev, st.st_ino) != (int(rec.get("dev", -1)), int(rec.get("ino", -1))):
+        return False
+    marker = target / CHECKOUT_NONCE_RELPATH
+    if marker.parent.is_symlink() or not marker.parent.is_dir():
+        return False
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        m_st = os.lstat(marker)
+        if m_st.st_size > 4096:
+            return False
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("docket_managed") is not True:
+        return False
+    if data.get("name") != target.name:
+        return False
+    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+        return False
+    return hmac.compare_digest(str(data.get("nonce") or ""), expected_nonce)
+
+
 def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
     if not target.exists():
         return False
@@ -175,17 +216,11 @@ def cleanup_run_workdirs(
                     if not child.is_dir():
                         continue
                     rec = records.get(child.name)
-                    if not rec:
+                    if not verify_managed_checkout_identity(child, rec, expected_run_id=run_id):
                         continue
-                    try:
-                        st = os.lstat(child)
-                    except OSError as exc:
-                        errors.append(f"{child}: {exc}")
-                        continue
-                    if (st.st_dev, st.st_ino) == (int(rec.get("dev", -1)), int(rec.get("ino", -1))):
-                        if _remove_dir_tree(child, errors):
-                            removed_checkout = True
-                            removed_managed_names.append(child.name)
+                    if _remove_dir_tree(child, errors):
+                        removed_checkout = True
+                        removed_managed_names.append(child.name)
                 try:
                     if not any(chk_dir.iterdir()):
                         chk_dir.rmdir()
