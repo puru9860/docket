@@ -162,7 +162,7 @@ def build_launch_args(
 
 def _agent_is_busy(agent_info: dict[str, Any]) -> bool:
     agent = agent_info.get("agent") if isinstance(agent_info.get("agent"), dict) else agent_info
-    state = str((agent or {}).get("state", "")).strip().lower()
+    state = str((agent or {}).get("agent_status") or (agent or {}).get("state") or "").strip().lower()
     return state in {"working", "busy", "running", "active"}
 
 

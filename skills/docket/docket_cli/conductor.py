@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
 from typing import Any
 
+from .collab import CollabEngine
 from .common import sha256_bytes, utc_now
+from .engine import DocketEngine
+from .errors import DocketError
 from .herdr import HerdrClient, HerdrError, build_launch_args, deliver_to_session
+from .prompts import render_builder_prompt, render_critique_prompt, render_reviewer_prompt
 from .storage import DocketStore
 from .wakes import register_session_hook
 
+_DOCKET_BIN = Path(__file__).resolve().parent.parent / "bin" / "docket"
+
+
+def _agent_status_str(agent_info: dict[str, Any]) -> str:
+    agent = agent_info.get("agent") if isinstance(agent_info.get("agent"), dict) else agent_info
+    return str((agent or {}).get("agent_status") or (agent or {}).get("state") or "").strip().lower()
+
 
 def _session_is_idle(agent_info: dict[str, Any]) -> bool:
-    agent = agent_info.get("agent") if isinstance(agent_info.get("agent"), dict) else agent_info
-    state = str((agent or {}).get("state", "")).strip().lower()
-    return state == "idle"
+    return _agent_status_str(agent_info) == "idle"
 
 
 def _session_is_busy(agent_info: dict[str, Any]) -> bool:
-    agent = agent_info.get("agent") if isinstance(agent_info.get("agent"), dict) else agent_info
-    state = str((agent or {}).get("state", "")).strip().lower()
-    return state in {"working", "busy", "running", "active"}
+    return _agent_status_str(agent_info) in {"working", "busy", "running", "active"}
 
 
 def _agent_field(agent_info: dict[str, Any], key: str) -> str:
@@ -73,14 +81,26 @@ class Conductor:
             raise HerdrError("HARNESS_MISSING", f"Session {session_id!r} has no harness configured.")
 
         anchor_pane = self._find_or_create_anchor_pane()
+        pane_env = {
+            "DOCKET_PROJECT": str(self.store.project_root),
+            "DOCKET_SESSION_ID": session_id,
+            "DOCKET_ROLE": str(ses["role"]),
+        }
+        if self.state_dir is not None:
+            pane_env["DOCKET_STATE_DIR"] = str(self.state_dir)
+        elif os.environ.get("DOCKET_STATE_DIR", "").strip():
+            pane_env["DOCKET_STATE_DIR"] = os.environ["DOCKET_STATE_DIR"].strip()
+        if self.config_dir is not None:
+            pane_env["DOCKET_CONFIG_DIR"] = str(self.config_dir)
+        elif os.environ.get("DOCKET_CONFIG_DIR", "").strip():
+            pane_env["DOCKET_CONFIG_DIR"] = os.environ["DOCKET_CONFIG_DIR"].strip()
+        if os.environ.get("PYTHONPYCACHEPREFIX", "").strip():
+            pane_env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"].strip()
+
         split_res = self.herdr.split_pane(
             anchor_pane,
             cwd=self.store.project_root,
-            env={
-                "DOCKET_PROJECT": str(self.store.project_root),
-                "DOCKET_SESSION_ID": session_id,
-                "DOCKET_ROLE": str(ses["role"]),
-            },
+            env=pane_env,
         )
         pane_obj = split_res.get("pane") if isinstance(split_res, dict) else None
         pane_id = str((pane_obj or {}).get("pane_id") or "")
@@ -91,11 +111,14 @@ class Conductor:
         self.herdr.start_agent(agent_name, harness, pane_id, launch_args=launch_args)
 
         harness_ref: str | None = None
-        try:
-            agent_info = self.herdr.get_agent(agent_name)
-            harness_ref = _agent_field(agent_info, "agent_session") or None
-        except HerdrError:
-            harness_ref = None
+        for target in (agent_name, pane_id):
+            try:
+                agent_info = self.herdr.get_agent(target)
+                harness_ref = _agent_field(agent_info, "agent_session") or None
+                if harness_ref:
+                    break
+            except HerdrError:
+                continue
 
         now = utc_now()
         with self.store.write_tx() as conn:
@@ -172,6 +195,73 @@ class Conductor:
             r for r in rows if r["role"] == target or r["agent_name"] == target
         ]
 
+    def _build_event_prompt(self, ev: dict[str, Any], ses: sqlite3.Row) -> str:
+        """Render a complete, role-clean, actionable prompt for the target session."""
+        proj = str(self.store.project_root)
+        docket_cmd = f"python3 {_DOCKET_BIN} --project {proj}"
+        kind = str(ev["workflow_kind"])
+        wid = str(ev["workflow_id"])
+        ev_type = str(ev["event_type"])
+
+        try:
+            if kind == "spawn":
+                with self.store.read_tx() as conn:
+                    sp = conn.execute(
+                        "SELECT * FROM spawns WHERE session_id = ?", (ses["session_id"],)
+                    ).fetchone()
+                if sp is not None:
+                    brief = self.store.get_blob_text(str(sp["brief_blob_sha256"]))
+                    return (
+                        f"# Docket Spawn Task: {sp['spawn_id']} ({sp['worker_name']})\n"
+                        f"Write policy: `{sp['write_policy']}`\n\n"
+                        f"{brief.strip()}\n\n"
+                        "When finished, report your result via:\n"
+                        f"`{docket_cmd} --caller spawn_worker spawn complete --spawn {sp['spawn_id']} --summary \"...\" --result \"...\"`"
+                    )
+
+            if kind == "discuss":
+                disc = CollabEngine(self.store).get_discussion(wid)
+                msgs = disc.get("messages") or []
+                recent = "\n".join(
+                    f"- [{m['seq']}] {m['sender']} ({m['kind']}): {m['body']}"
+                    for m in msgs[-4:]
+                )
+                return (
+                    f"# Docket Discussion: {wid} - {disc['topic']}\n"
+                    f"Participant: `{ses['agent_name']}` | Mode: `{disc['mode']}` | Round: {disc['round_number']}/{disc['max_rounds']}\n"
+                    + (f"\nBrief:\n{disc['brief']}\n" if disc.get("brief") else "")
+                    + (f"\nRecent messages:\n{recent}\n" if recent else "")
+                    + "\nReply on your turn via:\n"
+                    f"`{docket_cmd} --caller participant discuss post --conversation {wid} --sender {ses['agent_name']} --kind proposal --body \"...\"`"
+                )
+
+            if kind == "run" and ev.get("milestone_id"):
+                eng = DocketEngine(self.store)
+                ms_id = str(ev["milestone_id"])
+                cli_line = f"CLI: `{docket_cmd} --caller {ses['role']}`\n\n"
+                if ev_type == "contract.frozen":
+                    return cli_line + render_builder_prompt(
+                        eng, wid, ms_id, delta=False, config_dir=self.config_dir, state_dir=self.state_dir
+                    )
+                if ev_type == "round.changes_requested":
+                    return cli_line + render_builder_prompt(
+                        eng, wid, ms_id, delta=True, config_dir=self.config_dir, state_dir=self.state_dir
+                    )
+                if ev_type == "round.submitted":
+                    return cli_line + render_reviewer_prompt(
+                        eng, wid, ms_id, config_dir=self.config_dir, state_dir=self.state_dir
+                    )
+                if ev_type in {"contract.critique_required", "contract.critique_overridden"}:
+                    return cli_line + render_critique_prompt(eng, wid, ms_id)
+        except DocketError:
+            pass
+
+        return (
+            f"[docket {kind} {ev_type}] "
+            f"id={wid} event={ev['event_id']} "
+            f"payload={json.dumps(ev['payload'], sort_keys=True)}"
+        )
+
     def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
         """Auto-launch missing panes (when configured), deliver events, and nudge idle panes."""
         events = self.store.read_events(after_event_id=after_event_id, limit=200)
@@ -186,11 +276,6 @@ class Conductor:
                 targets = self._matching_sessions(conn, ev, include_unlaunched=auto_launch)
             if not targets:
                 continue
-            payload_text = (
-                f"[docket {ev['workflow_kind']} {ev['event_type']}] "
-                f"id={ev['workflow_id']} event={ev['event_id']} "
-                f"payload={json.dumps(ev['payload'], sort_keys=True)}"
-            )
             for ses in targets:
                 ses_id = str(ses["session_id"])
                 has_pane = bool(str(ses["pane_id"] or "").strip())
@@ -207,6 +292,7 @@ class Conductor:
                     ).fetchone()
                 if already is not None:
                     continue
+                payload_text = self._build_event_prompt(ev, ses)
                 dlv = deliver_to_session(
                     self.store,
                     self.herdr,

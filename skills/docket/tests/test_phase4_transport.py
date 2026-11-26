@@ -75,7 +75,7 @@ class FakeHerdr:
             st = self.agent_states.get(name, "idle" if name in self.idle_agents else "working")
             sid = self.agent_sessions.get(name, f"native-{name}")
             return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"result": {"agent": {"name": name, "state": st, "agent_session": sid}}}), ""
+                argv, 0, json.dumps({"result": {"agent": {"agent": name, "agent_status": st, "agent_session": sid}}}), ""
             )
         if args[:2] == ["pane", "read"]:
             return subprocess.CompletedProcess(argv, 0, "working...\n", "")
@@ -354,6 +354,30 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertIn("--auto", start_call)
         self.assertIn("--model", start_call)
         self.assertEqual(len(res["deliveries"]), 1)
+        # Verify rich builder prompt rendered and delivered instead of bare JSON event line
+        self.assertIn("# Builder Task: M01", fake.prompts[0][1])
+        self.assertIn("--project", fake.prompts[0][1])
+
+        # Verify spawn and discuss prompts include their exact actionable CLI commands
+        sb = self.collab.create_spawn_batch(
+            "planner",
+            workers=[{"worker_name": "spw-a", "harness": "codex", "brief": "Inspect calc"}],
+        )
+        disc = self.collab.create_discussion(
+            "planner",
+            topic="Check design",
+            mode="pair",
+            participants=[
+                {"name": "p-a", "harness": "claude"},
+                {"name": "p-b", "harness": "codex"},
+            ],
+            brief="Debate A vs B",
+        )
+        res_collab = conductor.step(after_event_id=res["cursor"], auto_launch=True)
+        self.assertEqual(len(res_collab["launched"]), 2)
+        delivered_texts = [t for _, t in fake.prompts]
+        self.assertTrue(any("spawn complete --spawn" in t and "Inspect calc" in t for t in delivered_texts))
+        self.assertTrue(any(f"discuss post --conversation {disc['conversation_id']}" in t for t in delivered_texts))
 
         # Populate Claude, multi-shard Codex, and agy transcripts matching session refs
         c_dir = self.root / "claude_home"
