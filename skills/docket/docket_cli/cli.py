@@ -233,7 +233,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--verify-log")
     p_sub.add_argument("--verify-log-file")
     p_sub.add_argument("--fix-gate-json")
+    p_sub.add_argument("--capture-git", action="store_true")
+    p_sub.add_argument("--run-verify", action="store_true")
+    p_sub.add_argument("--fix-cmds-json")
     p_sub.add_argument("--expected-revision", type=int)
+
+    p_chk = sub.add_parser("checkout", parents=[common], help="Export isolated baseline/candidate checkout")
+    p_chk.add_argument("--run-id", required=True)
+    p_chk.add_argument("--milestone", required=True)
+    p_chk.add_argument("--which", default="candidate", choices=["baseline", "candidate"])
+    p_chk.add_argument("--round", type=int, dest="round_number")
+    p_chk.add_argument("--dest")
+    p_chk.add_argument("--no-symlink-deps", action="store_true")
+
+    p_diff = sub.add_parser("diff", parents=[common], help="Show captured round diff")
+    p_diff.add_argument("--run-id", required=True)
+    p_diff.add_argument("--milestone", required=True)
+    p_diff.add_argument("--round", type=int, dest="round_number")
+
+    p_probe = sub.add_parser("probe-baseline", parents=[common], help="Run command on isolated baseline tree")
+    p_probe.add_argument("--run-id", required=True)
+    p_probe.add_argument("--milestone", required=True)
+    p_probe.add_argument("--cmd", dest="probe_cmd", required=True)
+    p_probe.add_argument("--timeout", type=int, default=60)
 
     p_dec = sub.add_parser("decide", parents=[common], help="Record a review verdict")
     p_dec.add_argument("--run-id", required=True)
@@ -538,8 +560,36 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             verify_status=args.verify_status,
             verify_log_text=_read_text_or_file(args.verify_log, args.verify_log_file),
             fix_gate=_load_json_input(args.fix_gate_json, default=None),
+            capture_git=args.capture_git,
+            run_verify=args.run_verify,
+            fix_check_cmds=_load_json_input(args.fix_cmds_json, default=None),
             expected_revision=args.expected_revision,
             request_id=request_id,
+        )
+
+    if args.cmd == "checkout":
+        return engine.export_milestone_checkout(
+            args.run_id,
+            args.milestone,
+            which=args.which,
+            round_number=args.round_number,
+            dest_dir=args.dest,
+            symlink_deps=not args.no_symlink_deps,
+        )
+
+    if args.cmd == "diff":
+        return engine.get_round_diff(
+            args.run_id,
+            args.milestone,
+            round_number=args.round_number,
+        )
+
+    if args.cmd == "probe-baseline":
+        return engine.probe_milestone_baseline(
+            args.run_id,
+            args.milestone,
+            cmd=args.probe_cmd,
+            timeout=args.timeout,
         )
 
     if args.cmd == "decide":

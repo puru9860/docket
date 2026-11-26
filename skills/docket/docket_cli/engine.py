@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import fnmatch
 import json
+from pathlib import Path
+import shutil
 import sqlite3
 from typing import Any
 
 from .auth import authorize
-from .common import canonical_json, new_id, sha256_json, utc_now
+from .common import canonical_json, ensure_private_dir, new_id, sha256_json, utc_now
 from .errors import ConflictError, NotFoundError, ValidationError
+from .evidence import capture_tree, diff_trees, export_checkout, inspect_repo
+from .gates import probe_baseline, run_fix_fail_before_gate, run_verify_commands
 from .storage import DocketStore
 
 TRIGGER_KEYS: tuple[str, ...] = (
@@ -1004,11 +1008,20 @@ class DocketEngine:
         expected_revision: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        baseline_capture: dict[str, Any] | None = None
+        with self.store.read_tx() as conn:
+            run_row_r = self._get_run(conn, run_id)
+            self._get_milestone(conn, run_id, milestone_ref)
+            repo_root = run_row_r["repo_root"]
+        if repo_root:
+            baseline_capture = capture_tree(self.store, repo_root)
+
         payload = {
             "run_id": run_id,
             "milestone_ref": milestone_ref,
             "user_instruction": user_instruction,
             "answers": answers or {},
+            "baseline_tree": baseline_capture["tree_sha"] if baseline_capture else None,
             "expected_revision": expected_revision,
         }
 
@@ -1108,10 +1121,19 @@ class DocketEngine:
             conn.execute(
                 """
                 UPDATE milestones
-                SET frozen_contract_id = ?, status = 'building', revision = ?, updated_at = ?
+                SET frozen_contract_id = ?, baseline_tree = COALESCE(?, baseline_tree),
+                    baseline_ref_json = COALESCE(?, baseline_ref_json),
+                    status = 'building', revision = ?, updated_at = ?
                 WHERE milestone_id = ?
                 """,
-                (ctr["contract_id"], new_rev, now, milestone_id),
+                (
+                    ctr["contract_id"],
+                    baseline_capture["tree_sha"] if baseline_capture else None,
+                    canonical_json(baseline_capture) if baseline_capture else None,
+                    new_rev,
+                    now,
+                    milestone_id,
+                ),
             )
             self._ensure_initial_sessions(conn, run_row, ms_row)
             event_id = self.store.emit_event(
@@ -1128,6 +1150,7 @@ class DocketEngine:
                 "milestone_id": milestone_id,
                 "contract_id": ctr["contract_id"],
                 "contract_sha256": ctr["contract_sha256"],
+                "baseline_tree": baseline_capture["tree_sha"] if baseline_capture else ms_row["baseline_tree"],
                 "milestone_status": "building",
                 "revision": new_rev,
                 "event_id": event_id,
@@ -1283,6 +1306,9 @@ class DocketEngine:
         verify_status: str = "not_run",
         verify_log_text: str | None = None,
         fix_gate: dict[str, Any] | None = None,
+        capture_git: bool = False,
+        run_verify: bool = False,
+        fix_check_cmds: dict[str, str] | None = None,
         expected_revision: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
@@ -1290,6 +1316,93 @@ class DocketEngine:
             raise ValidationError("INVALID_SUBMISSION", "Submission summary must be non-empty.")
         if verify_status not in VERIFY_STATUSES:
             raise ValidationError("INVALID_VERIFY_STATUS", f"Invalid verify_status {verify_status!r}.")
+
+        if not blocked and (capture_git or run_verify or fix_check_cmds):
+            with self.store.read_tx() as conn:
+                run_row_r = self._get_run(conn, run_id)
+                ms_row_r = self._get_milestone(conn, run_id, milestone_ref)
+                authorize(
+                    caller,
+                    "round.submit",
+                    authority_mode=run_row_r["authority_mode"],
+                    role_mode=run_row_r["role_mode"],
+                )
+                if ms_row_r["status"] not in {"building", "changes_requested"}:
+                    raise ConflictError(
+                        "INVALID_MILESTONE_STATE",
+                        f"Cannot submit while milestone is {ms_row_r['status']!r}.",
+                    )
+                if not ms_row_r["frozen_contract_id"]:
+                    raise ConflictError("NOT_FROZEN", "Milestone must be frozen before submitting.")
+                ctr_row_r = conn.execute(
+                    "SELECT * FROM contracts WHERE contract_id = ?",
+                    (ms_row_r["frozen_contract_id"],),
+                ).fetchone()
+                crit_rows_r = conn.execute(
+                    "SELECT criterion_id, kind FROM criteria WHERE contract_id = ?",
+                    (ms_row_r["frozen_contract_id"],),
+                ).fetchall()
+                repo_root_r = run_row_r["repo_root"]
+                baseline_tree_r = ms_row_r["baseline_tree"]
+
+            repo_info_r: dict[str, str] | None = inspect_repo(repo_root_r) if repo_root_r else None
+            if capture_git:
+                if not repo_info_r or not baseline_tree_r:
+                    raise ConflictError(
+                        "BASELINE_MISSING",
+                        "capture_git requires run.repo_root and a captured milestone baseline_tree.",
+                    )
+                cap = capture_tree(self.store, repo_info_r["path"])
+                candidate_tree = str(cap["tree_sha"])
+                diff_res = diff_trees(self.store, repo_info_r, baseline_tree_r, candidate_tree)
+                diff_text = diff_res["diff_text"]
+                changed_paths = diff_res["changed_paths"]
+
+            if run_verify:
+                assert ctr_row_r is not None
+                v_cmds = json.loads(ctr_row_r["verify_cmds_json"])
+                if candidate_tree and repo_info_r:
+                    work_dir = ensure_private_dir(self.store.data_root / "work") / f"ver-{new_id()}"
+                    try:
+                        export_checkout(self.store, repo_info_r, candidate_tree, work_dir, symlink_deps=True)
+                        v_res = run_verify_commands(v_cmds, work_dir)
+                    finally:
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                else:
+                    cwd_v = Path(repo_info_r["path"]) if repo_info_r else self.store.project_root
+                    v_res = run_verify_commands(v_cmds, cwd_v)
+                verify_status = str(v_res["status"])
+                verify_log_text = str(v_res["log_text"])
+                if verify_status == "failed":
+                    raise ValidationError(
+                        "VERIFY_GATE_FAILED",
+                        "Submit verify gate failed; fix verification failures before submitting.",
+                        details={"results": v_res["results"], "log_excerpt": verify_log_text[-1000:]},
+                    )
+
+            if fix_check_cmds:
+                fix_ids = {r["criterion_id"] for r in crit_rows_r if r["kind"] == "fix"}
+                for cid in fix_check_cmds:
+                    if cid not in fix_ids:
+                        raise ValidationError(
+                            "INVALID_FIX_CRITERION",
+                            f"fix_check_cmds references {cid!r}, which is not a frozen 'fix' criterion.",
+                        )
+                if not repo_info_r or not baseline_tree_r or not candidate_tree:
+                    raise ConflictError(
+                        "GIT_EVIDENCE_REQUIRED",
+                        "fix_check_cmds requires repo_root, baseline_tree, and candidate_tree.",
+                    )
+                fg = run_fix_fail_before_gate(
+                    self.store, repo_info_r, baseline_tree_r, candidate_tree, fix_check_cmds
+                )
+                fix_gate = fg
+                if fg["overall"] != "passed":
+                    raise ValidationError(
+                        "FIX_GATE_FAILED",
+                        f"Fix fail-before gate did not pass (overall={fg['overall']!r}).",
+                        details=fg,
+                    )
 
         # Write blobs strictly BEFORE opening SQLite write transaction.
         diff_sha = self.store.put_blob(diff_text) if diff_text is not None else None
@@ -2905,6 +3018,7 @@ class DocketEngine:
                             "depends_on": json.loads(m["depends_on_json"]),
                             "active_contract_id": m["active_contract_id"],
                             "frozen_contract_id": m["frozen_contract_id"],
+                            "baseline_tree": m["baseline_tree"],
                             "current_round": int(m["current_round"]),
                             "correction_rounds": int(m["correction_rounds"]),
                             "max_correction_rounds": int(m["max_correction_rounds"]),
@@ -3022,3 +3136,114 @@ class DocketEngine:
                 for o in op_rows
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Git Evidence & Baseline Helpers
+    # ------------------------------------------------------------------
+
+    def export_milestone_checkout(
+        self,
+        run_id: str,
+        milestone_ref: str,
+        *,
+        which: str = "candidate",
+        round_number: int | None = None,
+        dest_dir: Path | str | None = None,
+        symlink_deps: bool = True,
+    ) -> dict[str, Any]:
+        """Materialize an isolated baseline or candidate tree outside the user checkout."""
+        if which not in {"baseline", "candidate"}:
+            raise ValidationError("INVALID_WHICH", f"which must be 'baseline' or 'candidate', got {which!r}.")
+        with self.store.read_tx() as conn:
+            run_row = self._get_run(conn, run_id)
+            ms_row = self._get_milestone(conn, run_id, milestone_ref)
+            repo_root = run_row["repo_root"]
+            milestone_id = str(ms_row["milestone_id"])
+            code = str(ms_row["code"])
+            rnd_num = int(round_number) if round_number is not None else int(ms_row["current_round"])
+            if which == "baseline":
+                tree_sha = ms_row["baseline_tree"]
+            else:
+                rnd = conn.execute(
+                    "SELECT candidate_tree FROM rounds WHERE milestone_id = ? AND round_number = ?",
+                    (milestone_id, rnd_num),
+                ).fetchone()
+                if rnd is None:
+                    raise NotFoundError("ROUND_NOT_FOUND", f"Round {rnd_num} not found for {code!r}.")
+                tree_sha = rnd["candidate_tree"]
+
+        if not repo_root:
+            raise ConflictError("REPO_ROOT_REQUIRED", "Run has no repo_root configured.")
+        if not tree_sha:
+            raise ConflictError("TREE_MISSING", f"No {which} tree recorded for {code!r}.")
+        repo_info = inspect_repo(repo_root)
+        target = (
+            Path(dest_dir).resolve()
+            if dest_dir is not None
+            else (self.store.data_root / "checkouts" / run_id / f"{code}-r{rnd_num}-{which}")
+        )
+        exported = export_checkout(self.store, repo_info, tree_sha, target, symlink_deps=symlink_deps)
+        return {
+            "run_id": run_id,
+            "milestone_id": milestone_id,
+            "which": which,
+            "round_number": rnd_num if which == "candidate" else None,
+            "tree_sha": tree_sha,
+            "checkout_path": str(exported),
+        }
+
+    def get_round_diff(
+        self,
+        run_id: str,
+        milestone_ref: str,
+        *,
+        round_number: int | None = None,
+    ) -> dict[str, Any]:
+        """Return captured diff_text and changed_paths for a milestone round."""
+        with self.store.read_tx() as conn:
+            ms_row = self._get_milestone(conn, run_id, milestone_ref)
+            milestone_id = str(ms_row["milestone_id"])
+            rnd_num = int(round_number) if round_number is not None else int(ms_row["current_round"])
+            rnd = conn.execute(
+                "SELECT * FROM rounds WHERE milestone_id = ? AND round_number = ?",
+                (milestone_id, rnd_num),
+            ).fetchone()
+            if rnd is None:
+                raise NotFoundError("ROUND_NOT_FOUND", f"Round {rnd_num} not found for {ms_row['code']!r}.")
+        diff_text = (
+            self.store.get_blob_text(rnd["diff_blob_sha256"])
+            if rnd["diff_blob_sha256"]
+            else ""
+        )
+        return {
+            "run_id": run_id,
+            "milestone_id": milestone_id,
+            "round_number": rnd_num,
+            "baseline_tree": ms_row["baseline_tree"],
+            "candidate_tree": rnd["candidate_tree"],
+            "changed_paths": json.loads(rnd["changed_paths_json"]),
+            "diff_text": diff_text,
+        }
+
+    def probe_milestone_baseline(
+        self,
+        run_id: str,
+        milestone_ref: str,
+        *,
+        cmd: str,
+        timeout: int = 60,
+    ) -> dict[str, Any]:
+        """Run a diagnostic probe command on an isolated checkout of milestone's baseline_tree."""
+        if not (cmd or "").strip():
+            raise ValidationError("INVALID_PROBE", "Probe command must be non-empty.")
+        with self.store.read_tx() as conn:
+            run_row = self._get_run(conn, run_id)
+            ms_row = self._get_milestone(conn, run_id, milestone_ref)
+            repo_root = run_row["repo_root"]
+            baseline_tree = ms_row["baseline_tree"]
+        if not repo_root or not baseline_tree:
+            raise ConflictError("BASELINE_MISSING", "Milestone requires repo_root and baseline_tree.")
+        repo_info = inspect_repo(repo_root)
+        res = probe_baseline(self.store, repo_info, baseline_tree, cmd.strip(), timeout=timeout)
+        res.update({"run_id": run_id, "milestone_id": str(ms_row["milestone_id"]), "baseline_tree": baseline_tree})
+        return res
