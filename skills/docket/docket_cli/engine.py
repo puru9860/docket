@@ -3841,8 +3841,11 @@ class DocketEngine:
         res, replayed = self.store.run_idempotent_ex(request_id, "run.finish", caller, payload, op)
         prev_c = res.get("cleanup") if isinstance(res.get("cleanup"), dict) else None
         if not replayed or prev_c is None or bool(prev_c.get("errors")):
-            managed_records = self.store.get_managed_checkouts(run_id)
-            c_res = cleanup_run_workdirs(self.store.data_root, run_id, managed_records=managed_records)
+            c_res = cleanup_run_workdirs(
+                self.store.data_root,
+                run_id,
+                load_managed_records=lambda: self.store.get_managed_checkouts(run_id),
+            )
             removed_names = list(c_res.pop("removed_managed_names", []))
             if removed_names:
                 self.store.clear_managed_checkouts(run_id, removed_names)
@@ -3953,8 +3956,11 @@ class DocketEngine:
         res, replayed = self.store.run_idempotent_ex(request_id, "run.cancel", caller, payload, op)
         prev_c = res.get("cleanup") if isinstance(res.get("cleanup"), dict) else None
         if not replayed or prev_c is None or bool(prev_c.get("errors")):
-            managed_records = self.store.get_managed_checkouts(run_id)
-            c_res = cleanup_run_workdirs(self.store.data_root, run_id, managed_records=managed_records)
+            c_res = cleanup_run_workdirs(
+                self.store.data_root,
+                run_id,
+                load_managed_records=lambda: self.store.get_managed_checkouts(run_id),
+            )
             removed_names = list(c_res.pop("removed_managed_names", []))
             if removed_names:
                 self.store.clear_managed_checkouts(run_id, removed_names)

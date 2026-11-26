@@ -76,14 +76,25 @@ class Conductor:
         self.max_nudge_attempts = max(1, int(max_nudge_attempts))
         self._baseline_retry_after: dict[str, float] = {}
 
+    _INFLIGHT_LEASE_S: float = 420.0
+
+    def _lease_holder_matches(self, conn: sqlite3.Connection, lease_key: str, claim_id: str) -> bool:
+        row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (lease_key,)).fetchone()
+        if row is None:
+            return False
+        try:
+            obj = json.loads(str(row["value"]))
+        except ValueError:
+            return False
+        return isinstance(obj, dict) and obj.get("holder") == claim_id
+
     def _refresh_launch_lease(self, lease_key: str, claim_id: str, ttl: float = 360.0) -> bool:
         new_val = json.dumps({"holder": claim_id, "expires_at": time.time() + ttl})
         with self.store.write_tx() as conn:
-            upd = conn.execute(
-                "UPDATE schema_meta SET value = ? WHERE key = ? AND value LIKE ?",
-                (new_val, lease_key, f"%{claim_id}%"),
-            )
-        return upd.rowcount > 0
+            if not self._lease_holder_matches(conn, lease_key, claim_id):
+                return False
+            conn.execute("UPDATE schema_meta SET value = ? WHERE key = ?", (new_val, lease_key))
+            return True
 
     def _find_or_create_anchor_pane(self) -> str:
         label = "docket-" + sha256_bytes(str(self.store.project_root).encode("utf-8"))[:10]
@@ -163,6 +174,7 @@ class Conductor:
                         "harness": harness,
                         "model": model,
                         "ready": False,
+                        "deferred": True,
                         "error": "launch already in progress",
                     }
             conn.execute(
@@ -174,6 +186,7 @@ class Conductor:
             )
             pane_id = str(fresh_ses["pane_id"] or "").strip()
 
+        shares_planner = ses["role"] == "planner"
         try:
             existing_info: dict[str, Any] = {}
             if pane_id:
@@ -188,24 +201,28 @@ class Conductor:
                             existing_info = info
                             break
 
-            if pane_id and not existing_info:
                 with self.store.read_tx() as conn:
-                    shares_planner = (
-                        ses["role"] == "planner"
-                        or conn.execute(
-                            "SELECT 1 FROM sessions WHERE pane_id = ? AND role = 'planner' LIMIT 1",
-                            (pane_id,),
-                        ).fetchone()
-                        is not None
-                    )
-                if not shares_planner:
+                    if not shares_planner:
+                        shares_planner = (
+                            conn.execute(
+                                """
+                                SELECT 1 FROM sessions
+                                WHERE pane_id = ? AND role = 'planner'
+                                  AND workflow_kind = ? AND workflow_id = ?
+                                  AND status IN ('pending', 'active', 'idle')
+                                LIMIT 1
+                                """,
+                                (pane_id, str(ses["workflow_kind"]), str(ses["workflow_id"])),
+                            ).fetchone()
+                            is not None
+                        )
+                if not existing_info and not shares_planner:
                     try:
-                        pane_res = self.herdr._call("pane", "list")
-                        if isinstance(pane_res, dict) and isinstance(pane_res.get("panes"), list):
-                            live_panes = {str(p.get("pane_id") or "").strip() for p in pane_res["panes"]}
-                            if pane_id not in live_panes:
-                                pane_id = ""
-                                with self.store.write_tx() as conn:
+                        live_panes = {str(p.get("pane_id") or "").strip() for p in self.herdr.list_panes()}
+                        if pane_id not in live_panes:
+                            pane_id = ""
+                            with self.store.write_tx() as conn:
+                                if self._lease_holder_matches(conn, lease_key, claim_id):
                                     conn.execute(
                                         """
                                         UPDATE sessions SET pane_id = NULL, updated_at = ?
@@ -239,7 +256,17 @@ class Conductor:
                 if os.environ.get("PYTHONPYCACHEPREFIX", "").strip():
                     pane_env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"].strip()
 
-                self._refresh_launch_lease(lease_key, claim_id, ttl=360.0)
+                if not self._refresh_launch_lease(lease_key, claim_id, ttl=360.0):
+                    return {
+                        "session_id": session_id,
+                        "agent_name": agent_name,
+                        "pane_id": "",
+                        "harness": harness,
+                        "model": model,
+                        "ready": False,
+                        "deferred": True,
+                        "error": "launch lease lost before pane split",
+                    }
                 split_res = self.herdr.split_pane(
                     anchor_pane,
                     cwd=target_cwd,
@@ -249,16 +276,22 @@ class Conductor:
                 pane_id = str((pane_obj or {}).get("pane_id") or "")
                 if not pane_id:
                     raise HerdrError("HERDR_SPLIT_FAILED", f"split_pane returned no pane_id for {session_id!r}.")
-                # Persist pane_id immediately so retries never split duplicate panes.
+                # Persist pane_id immediately so retries never split duplicate panes, fenced by lease ownership.
+                lease_ok = True
                 with self.store.write_tx() as conn:
-                    upd_pane = conn.execute(
-                        """
-                        UPDATE sessions SET pane_id = ?, updated_at = ?
-                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
-                        """,
-                        (pane_id, utc_now(), session_id, generation),
-                    )
-                if upd_pane.rowcount == 0:
+                    if not self._lease_holder_matches(conn, lease_key, claim_id):
+                        lease_ok = False
+                        upd_rowcount = 0
+                    else:
+                        upd_pane = conn.execute(
+                            """
+                            UPDATE sessions SET pane_id = ?, updated_at = ?
+                            WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                            """,
+                            (pane_id, utc_now(), session_id, generation),
+                        )
+                        upd_rowcount = upd_pane.rowcount
+                if not lease_ok or upd_rowcount == 0:
                     try:
                         self.herdr.close_pane(pane_id)
                     except HerdrError:
@@ -270,7 +303,8 @@ class Conductor:
                         "harness": harness,
                         "model": model,
                         "ready": False,
-                        "error": "session retired or closed during split",
+                        "deferred": not lease_ok,
+                        "error": "launch lease lost during split" if not lease_ok else "session retired or closed during split",
                     }
 
             if not existing_info:
@@ -286,13 +320,14 @@ class Conductor:
                 cur_status = _agent_status_str(existing_info)
                 if cur_status == "blocked":
                     with self.store.write_tx() as conn:
-                        conn.execute(
-                            """
-                            UPDATE sessions SET status = 'idle', updated_at = ?
-                            WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
-                            """,
-                            (utc_now(), session_id, generation),
-                        )
+                        if self._lease_holder_matches(conn, lease_key, claim_id):
+                            conn.execute(
+                                """
+                                UPDATE sessions SET status = 'idle', updated_at = ?
+                                WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                                """,
+                                (utc_now(), session_id, generation),
+                            )
                     return {
                         "session_id": session_id,
                         "agent_name": agent_name,
@@ -302,22 +337,43 @@ class Conductor:
                         "ready": False,
                         "error": "agent is blocked waiting for interactive confirmation",
                     }
+            elif shares_planner:
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": pane_id,
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "error": "planner pane agent not reachable via herdr",
+                }
             else:
                 launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
-                self._refresh_launch_lease(lease_key, claim_id, ttl=360.0)
+                if not self._refresh_launch_lease(lease_key, claim_id, ttl=360.0):
+                    return {
+                        "session_id": session_id,
+                        "agent_name": agent_name,
+                        "pane_id": pane_id,
+                        "harness": harness,
+                        "model": model,
+                        "ready": False,
+                        "deferred": True,
+                        "error": "launch lease lost before agent start",
+                    }
                 try:
                     self.herdr.start_agent(herdr_name, harness, pane_id, launch_args=launch_args)
                 except HerdrError as exc:
                     if exc.code != "agent_not_ready":
                         raise
                     with self.store.write_tx() as conn:
-                        conn.execute(
-                            """
-                            UPDATE sessions SET status = 'idle', updated_at = ?
-                            WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
-                            """,
-                            (utc_now(), session_id, generation),
-                        )
+                        if self._lease_holder_matches(conn, lease_key, claim_id):
+                            conn.execute(
+                                """
+                                UPDATE sessions SET status = 'idle', updated_at = ?
+                                WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                                """,
+                                (utc_now(), session_id, generation),
+                            )
                     return {
                         "session_id": session_id,
                         "agent_name": agent_name,
@@ -349,30 +405,45 @@ class Conductor:
                     continue
 
             now = utc_now()
+            lease_lost = False
             with self.store.write_tx() as conn:
-                ses_cur = conn.execute(
-                    "SELECT status, generation FROM sessions WHERE session_id = ?", (session_id,)
-                ).fetchone()
-                if ses_cur is None or ses_cur["status"] in {"retired", "closed"} or int(ses_cur["generation"]) != generation:
-                    return {
-                        "session_id": session_id,
-                        "agent_name": agent_name,
-                        "pane_id": pane_id,
-                        "harness": harness,
-                        "model": model,
-                        "ready": False,
-                        "error": "session retired or closed during launch",
-                    }
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET pane_id = ?, herdr_name = COALESCE(herdr_name, ?),
-                        harness_session_ref = COALESCE(?, harness_session_ref),
-                        status = 'active', updated_at = ?
-                    WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
-                    """,
-                    (pane_id, herdr_name, harness_ref, now, session_id, generation),
-                )
+                if not self._lease_holder_matches(conn, lease_key, claim_id):
+                    lease_lost = True
+                else:
+                    ses_cur = conn.execute(
+                        "SELECT status, generation FROM sessions WHERE session_id = ?", (session_id,)
+                    ).fetchone()
+                    if ses_cur is None or ses_cur["status"] in {"retired", "closed"} or int(ses_cur["generation"]) != generation:
+                        return {
+                            "session_id": session_id,
+                            "agent_name": agent_name,
+                            "pane_id": pane_id,
+                            "harness": harness,
+                            "model": model,
+                            "ready": False,
+                            "error": "session retired or closed during launch",
+                        }
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET pane_id = ?, herdr_name = COALESCE(herdr_name, ?),
+                            harness_session_ref = COALESCE(?, harness_session_ref),
+                            status = 'active', updated_at = ?
+                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                        """,
+                        (pane_id, herdr_name, harness_ref, now, session_id, generation),
+                    )
+            if lease_lost:
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": "",
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "deferred": True,
+                    "error": "launch lease lost before activation",
+                }
 
             register_session_hook(
                 self.store,
@@ -392,10 +463,8 @@ class Conductor:
             }
         finally:
             with self.store.write_tx() as conn:
-                conn.execute(
-                    "DELETE FROM schema_meta WHERE key = ? AND value LIKE ?",
-                    (lease_key, f"%{claim_id}%"),
-                )
+                if self._lease_holder_matches(conn, lease_key, claim_id):
+                    conn.execute("DELETE FROM schema_meta WHERE key = ?", (lease_key,))
 
     def _event_is_actionable(
         self, conn: sqlite3.Connection, ev: dict[str, Any], ses: sqlite3.Row
@@ -734,7 +803,7 @@ class Conductor:
         with self.store.read_tx() as conn:
             retired_rows = conn.execute(
                 """
-                SELECT DISTINCT pane_id FROM sessions
+                SELECT pane_id, MIN(session_id) AS session_id FROM sessions
                 WHERE role != 'planner'
                   AND status IN ('retired', 'closed')
                   AND pane_id IS NOT NULL AND pane_id != ''
@@ -748,14 +817,47 @@ class Conductor:
                       WHERE role = 'planner'
                         AND pane_id IS NOT NULL AND pane_id != ''
                   )
+                GROUP BY pane_id
                 """
             ).fetchall()
         live_panes: set[str] = set()
         list_panes_ok: bool | None = None
-        now_wall = time.time()
         reap_blocked: list[dict[str, Any]] = []
+
+        def _ensure_live_panes() -> tuple[bool, set[str]]:
+            nonlocal live_panes, list_panes_ok
+            if list_panes_ok is None:
+                try:
+                    live_panes = {str(p.get("pane_id") or "").strip() for p in self.herdr.list_panes()}
+                    list_panes_ok = True
+                except HerdrError:
+                    list_panes_ok = False
+            return bool(list_panes_ok), live_panes
+
+        def _pane_still_reapable(conn: sqlite3.Connection, pid: str) -> bool:
+            row_r = conn.execute(
+                """
+                SELECT 1 FROM sessions
+                WHERE pane_id = ? AND role != 'planner' AND status IN ('retired', 'closed')
+                LIMIT 1
+                """,
+                (pid,),
+            ).fetchone()
+            if row_r is None:
+                return False
+            row_keep = conn.execute(
+                """
+                SELECT 1 FROM sessions
+                WHERE pane_id = ? AND (status IN ('pending', 'active', 'idle') OR role = 'planner')
+                LIMIT 1
+                """,
+                (pid,),
+            ).fetchone()
+            return row_keep is None
+
         for r in retired_rows:
             pid = str(r["pane_id"] or "").strip()
+            sid = str(r["session_id"] or "").strip()
             if not pid:
                 continue
             meta_key = f"reap_state:{pid}"
@@ -768,20 +870,86 @@ class Conductor:
                         r_state = parsed
                 except ValueError:
                     r_state = None
+            now_wall = time.time()
             if r_state is not None:
                 att_so_far = int(r_state.get("attempts", 0))
                 if att_so_far >= self.max_nudge_attempts:
+                    if now_wall >= float(r_state.get("next_retry_at", 0.0)):
+                        ok_l, panes_set = _ensure_live_panes()
+                        if ok_l and pid not in panes_set:
+                            with self.store.write_tx() as conn:
+                                if _pane_still_reapable(conn, pid):
+                                    conn.execute(
+                                        """
+                                        UPDATE sessions SET pane_id = NULL, updated_at = ?
+                                        WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                                        """,
+                                        (utc_now(), pid),
+                                    )
+                                conn.execute("DELETE FROM schema_meta WHERE key = ?", (meta_key,))
+                            continue
+                        with self.store.write_tx() as conn:
+                            cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
+                            if cur_row is not None:
+                                try:
+                                    cur_obj = json.loads(str(cur_row["value"]))
+                                except ValueError:
+                                    cur_obj = {}
+                                if isinstance(cur_obj, dict) and int(cur_obj.get("attempts", 0)) >= self.max_nudge_attempts:
+                                    cur_obj["next_retry_at"] = time.time() + max(self.nudge_backoff_s, 1.0)
+                                    conn.execute("UPDATE schema_meta SET value = ? WHERE key = ?", (json.dumps(cur_obj), meta_key))
                     reap_blocked.append(
                         {
                             "pane_id": pid,
+                            "session_id": sid,
                             "ready": False,
                             "code": "REAP_FAILED",
                             "error": str(r_state.get("error") or "pane reap exhausted retries"),
                         }
                     )
                     continue
+                if float(r_state.get("claim_expires_at", 0.0)) > now_wall:
+                    continue
                 if now_wall < float(r_state.get("next_retry_at", 0.0)):
                     continue
+
+            reap_claim = new_id("reap")
+            claimed_att = 0
+            with self.store.write_tx() as conn:
+                if not _pane_still_reapable(conn, pid):
+                    continue
+                cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
+                cur_obj: dict[str, Any] = {}
+                if cur_row is not None:
+                    try:
+                        p_obj = json.loads(str(cur_row["value"]))
+                        if isinstance(p_obj, dict):
+                            cur_obj = p_obj
+                    except ValueError:
+                        cur_obj = {}
+                now_tx = time.time()
+                claimed_att = int(cur_obj.get("attempts", 0))
+                if claimed_att >= self.max_nudge_attempts:
+                    continue
+                if float(cur_obj.get("claim_expires_at", 0.0)) > now_tx:
+                    continue
+                if now_tx < float(cur_obj.get("next_retry_at", 0.0)):
+                    continue
+                claimed_state = {
+                    "attempts": claimed_att,
+                    "next_retry_at": float(cur_obj.get("next_retry_at", 0.0)),
+                    "error": str(cur_obj.get("error") or ""),
+                    "claim_holder": reap_claim,
+                    "claim_expires_at": now_tx + 60.0,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO schema_meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (meta_key, json.dumps(claimed_state)),
+                )
+
             clear_pane = False
             try:
                 self.herdr.close_pane(pid)
@@ -790,33 +958,44 @@ class Conductor:
                 if exc.code in {"pane_not_found", "not_found"}:
                     clear_pane = True
                 else:
-                    if list_panes_ok is None:
-                        try:
-                            panes_data = self.herdr.list_panes()
-                            live_panes = {str(p.get("pane_id") or "").strip() for p in panes_data}
-                            list_panes_ok = True
-                        except HerdrError:
-                            list_panes_ok = False
-                    if list_panes_ok and pid not in live_panes:
+                    ok_l, panes_set = _ensure_live_panes()
+                    if ok_l and pid not in panes_set:
                         clear_pane = True
                     else:
-                        prev_att = int((r_state or {}).get("attempts", 0)) + 1
+                        prev_att = claimed_att + 1
                         wait_s = max(self.nudge_backoff_s, 1.0) * (2 ** (prev_att - 1))
                         err_msg = f"[{exc.code}] {exc.message}"
-                        self.store.set_meta(
-                            meta_key,
-                            json.dumps(
-                                {
-                                    "attempts": prev_att,
-                                    "next_retry_at": time.time() + wait_s,
-                                    "error": err_msg,
-                                }
-                            ),
-                        )
-                        if prev_att >= self.max_nudge_attempts:
+                        recorded = False
+                        with self.store.write_tx() as conn:
+                            cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
+                            cur_holder = ""
+                            if cur_row is not None:
+                                try:
+                                    cur_holder = str(json.loads(str(cur_row["value"])).get("claim_holder") or "")
+                                except ValueError:
+                                    cur_holder = ""
+                            if cur_holder == reap_claim and _pane_still_reapable(conn, pid):
+                                conn.execute(
+                                    "UPDATE schema_meta SET value = ? WHERE key = ?",
+                                    (
+                                        json.dumps(
+                                            {
+                                                "attempts": prev_att,
+                                                "next_retry_at": time.time() + wait_s,
+                                                "error": err_msg,
+                                                "claim_holder": "",
+                                                "claim_expires_at": 0.0,
+                                            }
+                                        ),
+                                        meta_key,
+                                    ),
+                                )
+                                recorded = True
+                        if recorded and prev_att >= self.max_nudge_attempts:
                             reap_blocked.append(
                                 {
                                     "pane_id": pid,
+                                    "session_id": sid,
                                     "ready": False,
                                     "code": "REAP_FAILED",
                                     "error": err_msg,
@@ -824,14 +1003,15 @@ class Conductor:
                             )
             if clear_pane:
                 with self.store.write_tx() as conn:
-                    conn.execute(
-                        """
-                        UPDATE sessions SET pane_id = NULL, updated_at = ?
-                        WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
-                        """,
-                        (utc_now(), pid),
-                    )
-                    conn.execute("DELETE FROM schema_meta WHERE key = ?", (meta_key,))
+                    if _pane_still_reapable(conn, pid):
+                        conn.execute(
+                            """
+                            UPDATE sessions SET pane_id = NULL, updated_at = ?
+                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                            """,
+                            (utc_now(), pid),
+                        )
+                        conn.execute("DELETE FROM schema_meta WHERE key = ?", (meta_key,))
         return reap_blocked
 
     _WAITING_RUN_EVENTS: frozenset[str] = frozenset(
@@ -843,6 +1023,7 @@ class Conductor:
             "contract.amended",
             "milestone.handed_off",
             "round.submitted",
+            "round.approved",
             "round.changes_requested",
             "round.holding_for_user",
             "round.blocked",
@@ -961,37 +1142,31 @@ class Conductor:
                         ex_meth = str(existing_dlv["method"] or "")
                         ex_stat = str(existing_dlv["status"] or "")
                         ex_att = int(existing_dlv["attempt"] or 0)
-                        if not (ex_meth == "stop_hook" and ex_stat == "sent" and ex_att < self.max_nudge_attempts):
-                            if ex_meth == "launch_pending" and ex_stat == "pending":
-                                ex_last_ref = _parse_iso_ts(existing_dlv["last_nudge_at"]) or _parse_iso_ts(
-                                    existing_dlv["updated_at"]
+                        if ex_meth == "launch_pending" and ex_stat == "pending":
+                            ex_last_ref = _parse_iso_ts(existing_dlv["last_nudge_at"]) or _parse_iso_ts(
+                                existing_dlv["updated_at"]
+                            )
+                            will_retry = (
+                                ex_att < self.max_nudge_attempts
+                                and (
+                                    self.nudge_backoff_s <= 0
+                                    or ex_last_ref is None
+                                    or (time.time() - ex_last_ref) >= self.nudge_backoff_s
                                 )
-                                fb_wait = (
-                                    max(self.nudge_backoff_s, 30.0)
-                                    if ex_meth == "herdr_fallback"
-                                    else self.nudge_backoff_s
+                            )
+                            if not will_retry:
+                                blocked_out.append(
+                                    {
+                                        "session_id": ses_id,
+                                        "agent_name": ses["agent_name"],
+                                        "pane_id": str(ses["pane_id"] or ""),
+                                        "harness": ses["harness"],
+                                        "model": ses["model"],
+                                        "ready": False,
+                                        "error": str(existing_dlv["error_text"] or "agent not ready"),
+                                    }
                                 )
-                                will_retry = (
-                                    ex_att < self.max_nudge_attempts
-                                    and (
-                                        fb_wait <= 0
-                                        or ex_last_ref is None
-                                        or (time.time() - ex_last_ref) >= fb_wait
-                                    )
-                                )
-                                if not will_retry:
-                                    blocked_out.append(
-                                        {
-                                            "session_id": ses_id,
-                                            "agent_name": ses["agent_name"],
-                                            "pane_id": str(ses["pane_id"] or ""),
-                                            "harness": ses["harness"],
-                                            "model": ses["model"],
-                                            "ready": False,
-                                            "error": str(existing_dlv["error_text"] or "agent not ready"),
-                                        }
-                                    )
-                            continue
+                        continue
                     needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
                         str(ses["harness"] or "").strip()
                     )
@@ -1014,6 +1189,10 @@ class Conductor:
                             )
                             continue
                         if not launch_res.get("ready", True):
+                            if launch_res.get("deferred"):
+                                held_this_event = True
+                                blocked_out.append(launch_res)
+                                continue
                             pend_id = self._record_pending_delivery(
                                 ev, ses, str(launch_res.get("error") or "agent not ready")
                             )
@@ -1052,9 +1231,17 @@ class Conductor:
 
         persisted_cursor = min(cursor, blocked_cursor_before) if blocked_cursor_before is not None else cursor
         if persisted_cursor > int(after_event_id):
-            prev = int(self.store.get_meta("conductor_cursor", "0") or "0")
-            if persisted_cursor > prev:
-                self.store.set_meta("conductor_cursor", str(persisted_cursor))
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO schema_meta (key, value) VALUES ('conductor_cursor', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = CASE
+                        WHEN CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)
+                        THEN excluded.value ELSE value
+                    END
+                    """,
+                    (str(persisted_cursor),),
+                )
 
         # Idle fallback check: nudge deliveries stuck unpicked on idle/recoverable sessions with backoff & cap.
         with self.store.read_tx() as conn:
@@ -1089,13 +1276,14 @@ class Conductor:
 
         nudges_out: list[dict[str, Any]] = []
         now_ts = time.time()
+        inflight_wait = max(self.nudge_backoff_s, self._INFLIGHT_LEASE_S)
         for row in stale_rows:
             dlv_id = str(row["delivery_id"])
             if dlv_id in freshly_delivered_ids:
                 continue
             last_ref = _parse_iso_ts(row["last_nudge_at"]) or _parse_iso_ts(row["updated_at"])
             min_wait = (
-                max(self.nudge_backoff_s, 30.0)
+                inflight_wait
                 if (row["dlv_status"] == "pending" and str(row["method"] or "") in {"herdr_prompt", "herdr_fallback"})
                 else self.nudge_backoff_s
             )
@@ -1143,19 +1331,48 @@ class Conductor:
             needs_relaunch = (not pane_id) or (not info)
             if needs_relaunch and (not auto_launch or not str(ses_full["harness"] or "").strip()):
                 continue
+            if needs_relaunch:
+                raw_lease = self.store.get_meta(f"launch_lease:{ses_full['session_id']}")
+                if raw_lease:
+                    try:
+                        l_obj = json.loads(raw_lease)
+                    except ValueError:
+                        l_obj = {}
+                    if isinstance(l_obj, dict) and float(l_obj.get("expires_at", 0.0)) > time.time():
+                        blocked_out.append(
+                            {
+                                "session_id": str(ses_full["session_id"]),
+                                "agent_name": agent_name,
+                                "pane_id": pane_id,
+                                "harness": ses_full["harness"],
+                                "model": ses_full["model"],
+                                "ready": False,
+                                "deferred": True,
+                                "error": "launch already in progress",
+                            }
+                        )
+                        continue
 
             prev_method = str(row["method"] or "")
             fail_method = "launch_pending" if prev_method in {"stop_hook", "launch_pending"} else "herdr_fallback"
+            if prev_method in {"stop_hook", "launch_pending"}:
+                payload_text = self._build_event_prompt(ev_obj, ses_full)
+                new_payload_sha = self.store.put_blob(payload_text)
+            else:
+                payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
+                new_payload_sha = str(row["payload_blob_sha256"])
+
             new_attempt = int(row["attempt"]) + 1
             claim_iso = utc_now()
             lease_cutoff_iso = datetime.fromtimestamp(
-                time.time() - max(self.nudge_backoff_s, 30.0), tz=timezone.utc
+                time.time() - inflight_wait, tz=timezone.utc
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
             with self.store.write_tx() as conn:
                 c_upd = conn.execute(
                     """
                     UPDATE deliveries
-                    SET attempt = ?, status = 'pending', method = 'herdr_fallback', last_nudge_at = ?, updated_at = ?
+                    SET attempt = ?, status = 'pending', method = 'herdr_fallback',
+                        payload_blob_sha256 = ?, last_nudge_at = ?, updated_at = ?
                     WHERE delivery_id = ? AND attempt = ?
                       AND status IN ('sent', 'pending', 'failed')
                       AND NOT (
@@ -1164,7 +1381,15 @@ class Conductor:
                           AND COALESCE(last_nudge_at, updated_at) > ?
                       )
                     """,
-                    (new_attempt, claim_iso, claim_iso, dlv_id, int(row["attempt"]), lease_cutoff_iso),
+                    (
+                        new_attempt,
+                        new_payload_sha,
+                        claim_iso,
+                        claim_iso,
+                        dlv_id,
+                        int(row["attempt"]),
+                        lease_cutoff_iso,
+                    ),
                 )
             if c_upd.rowcount == 0:
                 continue
@@ -1196,15 +1421,41 @@ class Conductor:
                 if not l_res.get("ready", True):
                     err_msg = str(l_res.get("error") or "agent not ready")
                     with self.store.write_tx() as conn:
-                        conn.execute(
-                            """
-                            UPDATE deliveries SET status = 'pending', method = ?, error_text = ?, updated_at = ?
-                            WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
-                            """,
-                            (fail_method, err_msg, utc_now(), dlv_id, new_attempt),
-                        )
+                        if l_res.get("deferred"):
+                            conn.execute(
+                                """
+                                UPDATE deliveries
+                                SET attempt = ?, status = ?, method = ?, last_nudge_at = ?, updated_at = ?
+                                WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
+                                """,
+                                (
+                                    int(row["attempt"]),
+                                    str(row["dlv_status"]),
+                                    prev_method,
+                                    row["last_nudge_at"],
+                                    utc_now(),
+                                    dlv_id,
+                                    new_attempt,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE deliveries SET status = 'pending', method = ?, error_text = ?, updated_at = ?
+                                WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
+                                """,
+                                (fail_method, err_msg, utc_now(), dlv_id, new_attempt),
+                            )
                     blocked_out.append(l_res)
                     continue
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE deliveries SET last_nudge_at = ?, updated_at = ?
+                        WHERE delivery_id = ? AND attempt = ? AND status = 'pending'
+                        """,
+                        (utc_now(), utc_now(), dlv_id, new_attempt),
+                    )
                 pane_id = str(l_res.get("pane_id") or pane_id).strip()
                 info = {}
                 for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
@@ -1220,14 +1471,18 @@ class Conductor:
                         active_target = cand
                         break
                 if not info or not _session_is_idle(info):
+                    now_busy = utc_now()
+                    with self.store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE deliveries
+                            SET status = 'pending', method = 'launch_pending', error_text = ?,
+                                last_nudge_at = ?, updated_at = ?
+                            WHERE delivery_id = ? AND attempt = ? AND status != 'picked_up'
+                            """,
+                            ("agent busy after relaunch", now_busy, now_busy, dlv_id, new_attempt),
+                        )
                     continue
-
-            if prev_method in {"stop_hook", "launch_pending"}:
-                payload_text = self._build_event_prompt(ev_obj, ses_full)
-                new_payload_sha = self.store.put_blob(payload_text)
-            else:
-                payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
-                new_payload_sha = str(row["payload_blob_sha256"])
 
             try:
                 self.herdr.prompt_agent(active_target, payload_text, wait_working=True, timeout_ms=2000)
@@ -1290,6 +1545,7 @@ class Conductor:
         unbounded = int(max_steps) <= 0
         all_launched: list[dict[str, Any]] = []
         all_blocked: list[dict[str, Any]] = []
+        seen_blocked: set[tuple[str, str, str, str]] = set()
         all_deliveries: list[dict[str, Any]] = []
         all_nudges: list[dict[str, Any]] = []
         steps = 0
@@ -1299,7 +1555,16 @@ class Conductor:
             steps += 1
             cursor = int(res["cursor"])
             all_launched.extend(res["launched"])
-            all_blocked.extend(res["blocked"])
+            for blk in res["blocked"]:
+                sig = (
+                    str(blk.get("code") or ""),
+                    str(blk.get("pane_id") or ""),
+                    str(blk.get("session_id") or ""),
+                    str(blk.get("error") or ""),
+                )
+                if sig not in seen_blocked:
+                    seen_blocked.add(sig)
+                    all_blocked.append(blk)
             all_deliveries.extend(res["deliveries"])
             all_nudges.extend(res["fallback_nudges"])
             if not unbounded and steps >= int(max_steps):

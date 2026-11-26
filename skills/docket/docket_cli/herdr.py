@@ -65,7 +65,9 @@ class HerdrClient:
 
     def list_panes(self) -> list[dict[str, Any]]:
         res = self._call("pane", "list")
-        return list(res.get("panes") or []) if isinstance(res, dict) else []
+        if not isinstance(res, dict) or not isinstance(res.get("panes"), list):
+            raise HerdrError("HERDR_INVALID_RESPONSE", "herdr pane list returned no panes list.")
+        return list(res["panes"])
 
     def create_tab(self, label: str, *, cwd: Path | str | None = None) -> dict[str, Any]:
         target_cwd = str(Path(cwd).resolve() if cwd is not None else self.cwd)

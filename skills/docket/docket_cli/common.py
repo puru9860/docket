@@ -132,18 +132,26 @@ def verify_managed_checkout_identity(
     rec: dict[str, Any] | None,
     *,
     expected_run_id: str | None = None,
+    expected_name: str | None = None,
 ) -> bool:
     """Verify target matches DB-recorded (dev, ino) AND non-symlink per-export nonce file."""
     if not isinstance(rec, dict):
         return False
-    expected_nonce = str(rec.get("nonce") or "").strip()
-    if not expected_nonce or target.is_symlink() or not target.is_dir():
+    raw_dev = rec.get("dev")
+    raw_ino = rec.get("ino")
+    if isinstance(raw_dev, bool) or isinstance(raw_ino, bool) or not isinstance(raw_dev, int) or not isinstance(raw_ino, int):
+        return False
+    raw_expected_nonce = rec.get("nonce")
+    if not isinstance(raw_expected_nonce, str):
+        return False
+    expected_nonce = raw_expected_nonce.strip()
+    if not expected_nonce or not expected_nonce.isascii() or target.is_symlink() or not target.is_dir():
         return False
     try:
         st = os.lstat(target)
     except OSError:
         return False
-    if (st.st_dev, st.st_ino) != (int(rec.get("dev", -1)), int(rec.get("ino", -1))):
+    if (st.st_dev, st.st_ino) != (raw_dev, raw_ino):
         return False
     marker = target / CHECKOUT_NONCE_RELPATH
     if marker.parent.is_symlink() or not marker.parent.is_dir():
@@ -159,11 +167,15 @@ def verify_managed_checkout_identity(
         return False
     if not isinstance(data, dict) or data.get("docket_managed") is not True:
         return False
-    if data.get("name") != target.name:
+    want_name = expected_name if expected_name is not None else target.name
+    if not isinstance(data.get("name"), str) or data.get("name") != want_name:
         return False
-    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+    if expected_run_id is not None and (not isinstance(data.get("run_id"), str) or data.get("run_id") != expected_run_id):
         return False
-    return hmac.compare_digest(str(data.get("nonce") or ""), expected_nonce)
+    raw_nonce = data.get("nonce")
+    if not isinstance(raw_nonce, str) or not raw_nonce or not raw_nonce.isascii():
+        return False
+    return hmac.compare_digest(raw_nonce, expected_nonce)
 
 
 def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
@@ -181,15 +193,16 @@ def cleanup_run_workdirs(
     run_id: str,
     *,
     managed_records: dict[str, dict[str, Any]] | None = None,
+    load_managed_records: Any = None,
 ) -> dict[str, Any]:
-    """Remove Docket-owned managed checkout exports (verified by dev/ino) and run work dir for run_id."""
+    """Remove Docket-owned managed checkout exports (move-then-validate under lock) and run work dir."""
     errors: list[str] = []
     removed_managed_names: list[str] = []
     removed_checkout = False
     removed_work = False
-    records = managed_records or {}
 
     with run_workdir_lock(data_root, run_id):
+        records = load_managed_records() if load_managed_records is not None else (managed_records or {})
         checkouts_root = data_root / "checkouts"
         work_root = data_root / "work"
 
@@ -202,6 +215,8 @@ def cleanup_run_workdirs(
             elif chk_dir.is_dir():
                 for child in sorted(chk_dir.iterdir()):
                     if child.is_symlink():
+                        continue
+                    if child.name.startswith((".docket-rm-", ".docket-bak-")):
                         continue
                     if child.is_file() and child.name.startswith(".") and child.name.endswith(".docket-owner"):
                         # Remove orphaned legacy v2-r2 sibling markers whose checkout dir is gone.
@@ -216,9 +231,25 @@ def cleanup_run_workdirs(
                     if not child.is_dir():
                         continue
                     rec = records.get(child.name)
-                    if not verify_managed_checkout_identity(child, rec, expected_run_id=run_id):
+                    if not isinstance(rec, dict) or not isinstance(rec.get("nonce"), str) or not str(rec.get("nonce") or "").strip():
                         continue
-                    if _remove_dir_tree(child, errors):
+                    quarantine = chk_dir / f".docket-rm-{new_id()}"
+                    try:
+                        os.rename(child, quarantine)
+                    except OSError as exc:
+                        errors.append(f"{child}: rename before validation failed: {exc}")
+                        continue
+                    if not verify_managed_checkout_identity(
+                        quarantine, rec, expected_run_id=run_id, expected_name=child.name
+                    ):
+                        try:
+                            os.rename(quarantine, child)
+                        except OSError as exc:
+                            errors.append(
+                                f"{child}: ownership check failed after move; preserved directory at {quarantine}: {exc}"
+                            )
+                        continue
+                    if _remove_dir_tree(quarantine, errors):
                         removed_checkout = True
                         removed_managed_names.append(child.name)
                 try:

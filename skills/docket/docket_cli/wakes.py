@@ -451,7 +451,7 @@ def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
             else:
                 clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
                 params: list[Any] = [after_cursor, eff_kind, eff_id]
-                if eff_kind == "run" and ses_row["milestone_id"]:
+                if eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] != "planner":
                     clauses.append("milestone_id = ?")
                     params.append(str(ses_row["milestone_id"]))
                 ev_rows = conn.execute(
@@ -683,7 +683,7 @@ def watch_for_wake(
                     if eff_id is not None:
                         clauses.append("workflow_id = ?")
                         params.append(eff_id)
-                    if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"]:
+                    if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] != "planner":
                         clauses.append("milestone_id = ?")
                         params.append(str(ses_row["milestone_id"]))
                     sql = (

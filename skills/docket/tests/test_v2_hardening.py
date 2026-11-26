@@ -2461,11 +2461,11 @@ class V2HardeningTests(unittest.TestCase):
         # Planner with milestone_id=M1 still receives run.ready_to_finish (milestone_id=None)
         engp.submit_round("builder", rp["run_id"], "M1", summary="Ready")
         engp.decide_round("reviewer", rp["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK")
+        sha_par = stp.put_blob("wake")
         with stp.write_tx() as conn:
             ev_fin = stp.emit_event(conn, "run", rp["run_id"], "run.ready_to_finish", target_role="planner")
             plan_ses = conn.execute("SELECT * FROM sessions WHERE workflow_id = ? AND role = 'planner'", (rp["run_id"],)).fetchone()
             b_par = conn.execute("SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'builder'", (rp["run_id"],)).fetchone()
-            sha_par = stp.put_blob("wake")
         with stp.read_tx() as conn:
             matched_fin = cond_h.__class__(stp, cond_h.herdr)._matching_sessions(
                 conn,
@@ -2490,6 +2490,7 @@ class V2HardeningTests(unittest.TestCase):
         with stp.read_tx() as conn:
             b_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (b_par["session_id"],)).fetchone()
         alias_splits: list[str] = []
+        alias_starts: list[str] = []
 
         def alias_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
             args = argv[1:]
@@ -2498,13 +2499,18 @@ class V2HardeningTests(unittest.TestCase):
             if args[:2] == ["pane", "split"]:
                 alias_splits.append("split")
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w1:pNEW"}}}), "")
+            if args[:2] == ["agent", "start"]:
+                alias_starts.append("start")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
             if args[:2] == ["agent", "get"]:
                 return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
 
         cond_alias = Conductor(stp, HerdrClient(proj_p, runner=alias_runner), config_dir=self.root / "cfg_p", state_dir=self.root / "st_p")
-        cond_alias.ensure_session_pane(b_row)
+        res_alias = cond_alias.ensure_session_pane(b_row)
         self.assertEqual(alias_splits, [])
+        self.assertEqual(alias_starts, [])
+        self.assertFalse(res_alias["ready"])
         with stp.read_tx() as conn:
             self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = ?", (b_par["session_id"],)).fetchone()["pane_id"], "w1:pPLAN")
 
@@ -2590,6 +2596,336 @@ class V2HardeningTests(unittest.TestCase):
         r_reap3 = Conductor(stp, HerdrClient(proj_p, runner=reap_stuck_runner), nudge_backoff_s=0.0, max_nudge_attempts=2).step(after_event_id=ev_fin)
         self.assertTrue(any(b.get("code") == "REAP_FAILED" and b.get("pane_id") == "w1:pSTUCK" for b in r_reap3["blocked"]))
         self.assertEqual(close_calls.get("w1:pSTUCK"), 2)
+
+    def test_round7_checkout_swap_reload_and_marker_json(self) -> None:
+        from docket_cli.common import CHECKOUT_NONCE_RELPATH, cleanup_run_workdirs, verify_managed_checkout_identity
+
+        proj = self.root / "proj_r7_chk"
+        proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+        (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj, check=True)
+
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        run = eng.create_run("planner", title="R7", goal="R7", role_mode="2-role", repo_root=str(proj))
+        # R6-4 / R6-P1-7: Milestone code with quotes/backslash writes valid JSON marker & exports cleanly
+        weird_code = 'M"1\\x'
+        eng.add_milestone("planner", run["run_id"], code=weird_code, title="Weird")
+        eng.draft_contract("planner", run["run_id"], weird_code, summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", run["run_id"], weird_code, user_instruction="Go")
+        exp1 = eng.export_milestone_checkout(run["run_id"], weird_code, which="baseline")
+        exp1_path = Path(exp1["checkout_path"])
+        self.assertTrue(exp1_path.is_dir())
+        # Re-export default replaces genuine nonce-marked checkout even with quoted milestone code
+        eng.export_milestone_checkout(run["run_id"], weird_code, which="baseline")
+        self.assertTrue(exp1_path.is_dir())
+
+        # R6-P1-7: Non-ASCII nonce does not raise TypeError in verify_managed_checkout_identity
+        rec = st.get_managed_checkout(run["run_id"], exp1_path.name)
+        assert rec is not None
+        (exp1_path / CHECKOUT_NONCE_RELPATH).write_text(
+            json.dumps({"docket_managed": True, "run_id": run["run_id"], "name": exp1_path.name, "nonce": "é"}),
+            encoding="utf-8",
+        )
+        self.assertFalse(verify_managed_checkout_identity(exp1_path, rec, expected_run_id=run["run_id"]))
+
+        # R6-P1-7: Tracked .docket/.checkout-owner.json in explicit tree is rejected cleanly
+        (proj / CHECKOUT_NONCE_RELPATH).parent.mkdir(parents=True, exist_ok=True)
+        (proj / CHECKOUT_NONCE_RELPATH).write_text('{"forged":true}\n', encoding="utf-8")
+        subprocess.run(["git", "add", "-f", str(CHECKOUT_NONCE_RELPATH)], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "tracked-marker"], cwd=proj, check=True)
+        with self.assertRaises(ValidationError) as ctx_trk:
+            export_checkout(
+                st, inspect_repo(proj), "HEAD", st.data_root / "checkouts" / run["run_id"] / "tracked-test",
+                allow_managed_replace=True, scope=run["run_id"],
+            )
+        self.assertEqual(ctx_trk.exception.code, "INVALID_CHECKOUT_DEST")
+
+        # R6-P0-1: Deterministic swap after verify must NEVER delete replacement dir!
+        run2 = eng.create_run("planner", title="R7b", goal="R7b", role_mode="2-role")
+        cap2 = capture_tree(st, proj, scope=run2["run_id"])
+        swap_dir = st.data_root / "checkouts" / run2["run_id"] / "baseline"
+        swap_dir.parent.mkdir(parents=True, exist_ok=True)
+        export_checkout(st, inspect_repo(proj), cap2["tree_sha"], swap_dir, allow_managed_replace=True, scope=run2["run_id"])
+        aside_dir = st.data_root / "user-aside"
+        orig_rename = os.rename
+
+        def evil_rename(src: object, dst: object) -> None:
+            # Swap directory ONLY on the quarantine rename inside cleanup (or simulate race before move?):
+            # Move original away & drop user dir right before cleanup moves swap_dir to quarantine!
+            if Path(src) == swap_dir and ".docket-rm-" in Path(dst).name:
+                orig_rename(swap_dir, aside_dir)
+                swap_dir.mkdir(parents=True)
+                (swap_dir / "precious.txt").write_text("user data", encoding="utf-8")
+            orig_rename(src, dst)
+
+        with mock.patch("docket_cli.common.os.rename", side_effect=evil_rename):
+            c_res = cleanup_run_workdirs(
+                st.data_root, run2["run_id"], load_managed_records=lambda: st.get_managed_checkouts(run2["run_id"])
+            )
+        self.assertTrue((aside_dir / CHECKOUT_NONCE_RELPATH).is_file())
+        self.assertTrue((swap_dir / "precious.txt").exists())
+        self.assertNotIn("baseline", c_res["removed_managed_names"])
+        shutil.rmtree(aside_dir, ignore_errors=True)
+
+        # R6-P1-5: Real export -> cancel_run removes genuine nonce-marked checkout
+        run3 = eng.create_run("planner", title="R7c", goal="R7c", role_mode="2-role", repo_root=str(proj))
+        eng.add_milestone("planner", run3["run_id"], code="M1", title="M1")
+        eng.draft_contract("planner", run3["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", run3["run_id"], "M1", user_instruction="Go")
+        exp3 = eng.export_milestone_checkout(run3["run_id"], "M1", which="baseline")
+        exp3_dir = Path(exp3["checkout_path"])
+        self.assertTrue(exp3_dir.is_dir())
+        c3 = eng.cancel_run("planner", run3["run_id"], reason="done", user_instruction="cancel")
+        self.assertTrue(c3["cleanup"]["removed_checkout"])
+        self.assertFalse(exp3_dir.exists())
+
+    def test_round7_delivery_stop_hook_busy_relaunch_and_contention(self) -> None:
+        import threading
+
+        proj = self.root / "proj_r7_dlv"
+        proj.mkdir()
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="D7", goal="D7", role_mode="3-role")
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.add_milestone("planner", r["run_id"], code="M2", title="M2")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+        eng.submit_round("builder", r["run_id"], "M1", summary="Blocked", blocked=True)
+        eng.draft_contract("planner", r["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M2", user_instruction="Go2")
+        eng.submit_round("builder", r["run_id"], "M2", summary="Ready")
+        with st.read_tx() as conn:
+            rev_id = conn.execute("SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'reviewer' AND milestone_id LIKE '%:M2'", (r["run_id"],)).fetchone()["session_id"]
+            ev_blk = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? AND event_type = 'round.blocked'", (r["run_id"],)).fetchone()["event_id"]
+            ev_sub = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? AND event_type = 'round.submitted' AND milestone_id LIKE '%:M2'", (r["run_id"],)).fetchone()["event_id"]
+        with st.write_tx() as conn:
+            conn.execute("UPDATE sessions SET harness = 'claude', pane_id = 'w1:pREV', status = 'idle' WHERE session_id = ?", (rev_id,))
+        register_session_hook(st, session_id=rev_id, harness_session_ref="nat-rev", state_dir=self.root / "st_d7")
+        # Genuine Stop-generated receipt with banner + updated_at=now
+        wc, _ = watch_for_wake(st, session_id=rev_id, after_event_id=ev_sub - 1, timeout=0.05)
+        self.assertEqual(wc, 3)
+
+        # R6-P1-2: 3600s backoff stops prompt on fresh stop_hook/sent BOTH before and at ev_sub
+        start_calls = 0
+
+        def r7_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal start_calls
+            args = argv[1:]
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            if args[:2] == ["agent", "start"]:
+                start_calls += 1
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "loading"}}))
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w1:pREV"}]}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_long = Conductor(st, HerdrClient(proj, runner=r7_runner), config_dir=self.root / "cfg_d7", state_dir=self.root / "st_d7", nudge_backoff_s=3600.0, max_nudge_attempts=3)
+        for _ in range(5):
+            cond_long.step(after_event_id=ev_blk - 1, auto_launch=True)
+        self.assertEqual(start_calls, 0)
+
+        # R6-1: With backoff=0 and held cursor, stop_hook/sent + agent_not_ready caps cleanly at max_nudge_attempts (1 initial + 2 retries? initial stop_hook is att=1 -> 2 retries = 2 calls!)
+        cond_zero = Conductor(st, HerdrClient(proj, runner=r7_runner), config_dir=self.root / "cfg_d7", state_dir=self.root / "st_d7", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        for _ in range(6):
+            cond_zero.step(after_event_id=ev_blk - 1, auto_launch=True)
+        self.assertEqual(start_calls, 2)
+
+        # R6-2 & R6-P1-1: Relaunch succeeds while agent is busy -> next idle retry sends FULL task prompt, NOT banner!
+        proj_wb = self.root / "proj_r7_wb"
+        proj_wb.mkdir()
+        st_wb = DocketStore(proj_wb)
+        st_wb.init_db()
+        sb = CollabEngine(st_wb).create_spawn_batch("planner", workers=[{"worker_name": "wb", "harness": "codex", "brief": "Implement REAL task xyz"}])
+        wb_id = sb["spawns"][0]["session_id"]
+        with st_wb.read_tx() as conn:
+            ev_wb = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? ORDER BY event_id DESC LIMIT 1", (sb["batch_id"],)).fetchone()["event_id"]
+        sha_ban = st_wb.put_blob("wake-banner-only")
+        with st_wb.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES ('dlv_wb', ?, ?, 1, ?, 'stop_hook', 'sent', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (ev_wb, wb_id, sha_ban),
+            )
+        wb_state = {"started": False, "busy": True}
+        wb_prompts: list[str] = []
+
+        def wb_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pWB"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pWB"}}}), "")
+            if args[:2] == ["agent", "start"]:
+                wb_state["started"] = True
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            if args[:2] == ["agent", "get"]:
+                if not wb_state["started"]:
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                st_str = "working" if wb_state["busy"] else "idle"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": st_str, "pane_id": "w:pWB"}}}), "")
+            if args[:2] == ["agent", "prompt"]:
+                wb_prompts.append(args[3])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_wb = Conductor(st_wb, HerdrClient(proj_wb, runner=wb_runner), config_dir=self.root / "cfg_d7", state_dir=self.root / "st_d7", nudge_backoff_s=0.0, max_nudge_attempts=4)
+        cond_wb.step(after_event_id=ev_wb, auto_launch=True)  # launches & sees working
+        self.assertEqual(wb_prompts, [])
+        wb_state["busy"] = False
+        cond_wb.step(after_event_id=ev_wb, auto_launch=True)  # becomes idle -> must send full brief!
+        self.assertEqual(len(wb_prompts), 1)
+        self.assertIn("Implement REAL task xyz", wb_prompts[0])
+
+        # R6-P1-3: Contention during launch does NOT burn delivery budget!
+        proj_wc = self.root / "proj_r7_wc"
+        proj_wc.mkdir()
+        st_wc = DocketStore(proj_wc)
+        st_wc.init_db()
+        sb_c = CollabEngine(st_wc).create_spawn_batch("planner", workers=[{"worker_name": "wc", "harness": "codex", "brief": "Contend task"}])
+        wc_id = sb_c["spawns"][0]["session_id"]
+        with st_wc.read_tx() as conn:
+            ev_wc = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? ORDER BY event_id DESC LIMIT 1", (sb_c["batch_id"],)).fetchone()["event_id"]
+        in_split = threading.Event()
+        rel_split = threading.Event()
+        wc_prompts: list[str] = []
+
+        def contend_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": [{"tab_id": "t", "label": "lbl"}]}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pWC"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                in_split.set()
+                rel_split.wait(timeout=3.0)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pWC"}}}), "")
+            if args[:2] == ["agent", "get"]:
+                if not rel_split.is_set():
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:pWC"}}}), "")
+            if args[:2] == ["agent", "prompt"]:
+                wc_prompts.append(args[3])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_c1 = Conductor(st_wc, HerdrClient(proj_wc, runner=contend_runner), config_dir=self.root / "cfg_d7", state_dir=self.root / "st_d7", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        cond_c2 = Conductor(st_wc, HerdrClient(proj_wc, runner=contend_runner), config_dir=self.root / "cfg_d7", state_dir=self.root / "st_d7", nudge_backoff_s=0.0, max_nudge_attempts=3)
+        t_c1 = threading.Thread(target=lambda: cond_c1.step(after_event_id=ev_wc - 1, auto_launch=True))
+        t_c1.start()
+        try:
+            self.assertTrue(in_split.wait(timeout=2.0))
+            for _ in range(4):
+                cond_c2.step(after_event_id=ev_wc - 1, auto_launch=True)
+        finally:
+            rel_split.set()
+            t_c1.join(timeout=3.0)
+        self.assertEqual(len(wc_prompts), 1)
+        self.assertIn("Contend task", wc_prompts[0])
+        with st_wc.read_tx() as conn:
+            dlv_wc = conn.execute("SELECT status, attempt FROM deliveries WHERE session_id = ? AND event_id = ?", (wc_id, ev_wc)).fetchone()
+            self.assertEqual(dlv_wc["attempt"], 1)
+
+    def test_round7_lease_fencing_planner_pane_reaper_and_cursor(self) -> None:
+        proj = self.root / "proj_r7_lease"
+        proj.mkdir()
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="L7", goal="L7", role_mode="2-role")
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.add_milestone("planner", r["run_id"], code="M2", title="M2")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+        eng.submit_round("builder", r["run_id"], "M1", summary="OK")
+        eng.decide_round("reviewer", r["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK")
+
+        # R6-P2-2: round.approved holds cursor until late planner registers!
+        with st.read_tx() as conn:
+            ev_app = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? AND event_type = 'round.approved'", (r["run_id"],)).fetchone()["event_id"]
+        empty_runner = lambda argv, _cwd: subprocess.CompletedProcess(
+            argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w1:pP"}], "agent": {"agent": "claude", "agent_status": "idle", "pane_id": "w1:pP"}}}), ""
+        )
+        cond_l = Conductor(st, HerdrClient(proj, runner=empty_runner), config_dir=self.root / "cfg_l", state_dir=self.root / "st_l")
+        hold_res = cond_l.step(after_event_id=ev_app - 1, auto_launch=True)
+        self.assertLess(hold_res["cursor"], ev_app)
+        register_session_hook(st, role="planner", run_id=r["run_id"], milestone_ref="M2", pane_id="w1:pP", harness_session_ref="nat-p7", state_dir=self.root / "st_l")
+        res_app = cond_l.step(after_event_id=hold_res["cursor"], auto_launch=True)
+        self.assertGreaterEqual(res_app["cursor"], ev_app)
+
+        # R6-P1-4: Expired lease holder aborts on failed refresh and does NOT overwrite new owner's pane!
+        sb_l = CollabEngine(st).create_spawn_batch("planner", workers=[{"worker_name": "wl", "harness": "codex", "brief": "Fence"}])
+        wl_id = sb_l["spawns"][0]["session_id"]
+        with st.read_tx() as conn:
+            wl_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (wl_id,)).fetchone()
+        import threading
+        in_split_l = threading.Event()
+        rel_split_l = threading.Event()
+        splits_l: list[str] = []
+
+        def steal_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pNEW"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                splits_l.append("split")
+                in_split_l.set()
+                rel_split_l.wait(timeout=3.0)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pOLD"}}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_old = Conductor(st, HerdrClient(proj, runner=steal_runner), config_dir=self.root / "cfg_l", state_dir=self.root / "st_l")
+        res_old: list[dict[str, object]] = []
+        t_old = threading.Thread(target=lambda: res_old.append(cond_old.ensure_session_pane(wl_row)))
+        t_old.start()
+        try:
+            self.assertTrue(in_split_l.wait(timeout=2.0))
+            with st.write_tx() as conn:
+                conn.execute("UPDATE schema_meta SET value = ? WHERE key = ?", (json.dumps({"holder": "other", "expires_at": 9999999999.0}), f"launch_lease:{wl_id}"))
+                conn.execute("UPDATE sessions SET pane_id = 'w:pNEW', status = 'active' WHERE session_id = ?", (wl_id,))
+        finally:
+            rel_split_l.set()
+            t_old.join(timeout=3.0)
+        self.assertTrue(res_old and not res_old[0]["ready"])
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = ?", (wl_id,)).fetchone()["pane_id"], "w:pNEW")
+
+        # R6-P1-6 & R6-P2-1 & R6-8: {"result": {}} without panes list does NOT clear pane ID; run_loop deduplicates REAP_FAILED
+        with st.write_tx() as conn:
+            conn.execute("INSERT INTO sessions (session_id, workflow_kind, workflow_id, role, agent_name, pane_id, generation, status, created_at, updated_at) VALUES ('ses_badlist', 'run', ?, 'builder', 'b_bl', 'w1:pBL', 1, 'retired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (r["run_id"],))
+
+        def badlist_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["pane", "close"]:
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "busy", "message": "busy"}}))
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_bl = Conductor(st, HerdrClient(proj, runner=badlist_runner), nudge_backoff_s=0.0, max_nudge_attempts=1)
+        loop_res = cond_bl.run_loop(after_event_id=res_app["cursor"], max_steps=4, poll_interval=0.01, auto_launch=False)
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = 'ses_badlist'").fetchone()["pane_id"], "w1:pBL")
+        reap_blks = [b for b in loop_res["blocked"] if b.get("code") == "REAP_FAILED" and b.get("pane_id") == "w1:pBL"]
+        self.assertEqual(len(reap_blks), 1)
+        self.assertEqual(reap_blks[0].get("session_id"), "ses_badlist")
 
 
 if __name__ == "__main__":

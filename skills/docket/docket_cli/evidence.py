@@ -14,6 +14,7 @@ from typing import Any
 from .common import (
     CHECKOUT_NONCE_RELPATH,
     atomic_write_bytes,
+    canonical_json,
     ensure_private_dir,
     new_id,
     run_workdir_lock,
@@ -751,22 +752,64 @@ def export_checkout(
                         "INVALID_CHECKOUT_DEST",
                         f"Export staging {marker_path.parent} has conflicting .docket entry.",
                     )
+                if marker_path.is_symlink() or marker_path.exists():
+                    raise ValidationError(
+                        "INVALID_CHECKOUT_DEST",
+                        "Exported tree collides with reserved Docket checkout ownership path .docket/.checkout-owner.json.",
+                    )
                 ensure_private_dir(marker_path.parent)
                 atomic_write_bytes(
                     marker_path,
                     (
-                        f'{{"docket_managed":true,"run_id":"{scope}","name":"{target.name}","tree_sha":"{tree_sha}","nonce":"{owner_nonce}"}}\n'
+                        canonical_json(
+                            {
+                                "docket_managed": True,
+                                "run_id": scope,
+                                "name": target.name,
+                                "tree_sha": tree_sha,
+                                "nonce": owner_nonce,
+                            }
+                        )
+                        + "\n"
                     ).encode("utf-8"),
                     mode=0o600,
                 )
-                if target.exists():
-                    if not _is_recorded_managed_checkout(store, scope, target):
+                if target.is_symlink() or target.exists():
+                    if target.is_symlink():
                         raise ValidationError(
                             "DEST_ALREADY_EXISTS",
-                            f"Managed checkout destination {target} exists without Docket ownership record; remove it manually before replacing.",
+                            f"Managed checkout destination {target} is a symlink; refusing replacement.",
                         )
-                    backup = target.parent / f".docket-bak-{new_id()}"
-                    os.replace(target, backup)
+                    cand_bak = target.parent / f".docket-bak-{new_id()}"
+                    try:
+                        os.rename(target, cand_bak)
+                    except OSError as exc:
+                        raise ValidationError(
+                            "DEST_ALREADY_EXISTS",
+                            f"Could not stage existing destination {target} for ownership check: {exc}",
+                        ) from exc
+                    if not verify_managed_checkout_identity(
+                        cand_bak,
+                        store.get_managed_checkout(scope, target.name),
+                        expected_run_id=scope,
+                        expected_name=target.name,
+                    ):
+                        restored = False
+                        try:
+                            os.rename(cand_bak, target)
+                            restored = True
+                        except OSError:
+                            restored = False
+                        detail = (
+                            "remove it manually before replacing."
+                            if restored
+                            else f"preserved moved directory at {cand_bak} for manual recovery."
+                        )
+                        raise ValidationError(
+                            "DEST_ALREADY_EXISTS",
+                            f"Managed checkout destination {target} exists without Docket ownership record; {detail}",
+                        )
+                    backup = cand_bak
                 os.replace(staging, target)
                 st = os.lstat(target)
                 store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha, owner_nonce)
