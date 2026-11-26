@@ -3819,6 +3819,40 @@ class V2HardeningTests(unittest.TestCase):
         self.assertEqual(splits2, [])
         self.assertTrue(any(e["event_type"] == "round.changes_requested" for e in loop_chg["planner_events"]))
 
+    def test_capture_tree_when_docket_dir_is_gitignored(self) -> None:
+        proj = self.root / "proj_gitignored_docket"
+        proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+        (proj / ".gitignore").write_text(".docket/\n__pycache__/\n", encoding="utf-8")
+        (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (proj / ".docket").mkdir()
+        (proj / ".docket" / "tracked.txt").write_text("legacy\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore", "app.py"], cwd=proj, check=True)
+        subprocess.run(["git", "add", "-f", ".docket/tracked.txt"], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj, check=True)
+
+        st = DocketStore(proj)
+        st.init_db()
+        (proj / ".docket" / "untracked.txt").write_text("temp\n", encoding="utf-8")
+        (proj / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (proj / "new_file.py").write_text("y = 3\n", encoding="utf-8")
+
+        cap = capture_tree(st, proj, scope="run_gitign")
+        listed = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", cap["tree_sha"]],
+            cwd=proj,
+            env={**os.environ, "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(st.git_objects_dir)},
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn("app.py", listed)
+        self.assertIn("new_file.py", listed)
+        self.assertIn(".gitignore", listed)
+        self.assertFalse(any(p == ".docket" or p.startswith(".docket/") for p in listed))
+
 
 if __name__ == "__main__":
     unittest.main()

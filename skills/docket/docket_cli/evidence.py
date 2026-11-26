@@ -468,7 +468,26 @@ def capture_tree(
                 raise StorageError("GIT_CAPTURE_FAILED", f"read-tree failed: {r_empty.stderr.strip()}")
             pre_stage = {}
 
-        rel_dockets, exclude_specs = _docket_exclude_paths(store, repo_path)
+        rel_dockets, _ = _docket_exclude_paths(store, repo_path)
+        active_exclude_specs: list[str] = []
+        for rel_posix in rel_dockets:
+            ignored = False
+            for probe_path in (rel_posix, f"{rel_posix}/"):
+                r_ign = _run_git(
+                    repo_path,
+                    "check-ignore",
+                    "--no-index",
+                    "--quiet",
+                    "--",
+                    probe_path,
+                    env=env,
+                    extra_config=excludes_args,
+                )
+                if r_ign.returncode == 0:
+                    ignored = True
+                    break
+            if not ignored:
+                active_exclude_specs.append(f":(exclude){rel_posix}")
         head_modes = _read_head_modes(repo_path, repo_info["head"], env)
 
         r_add = _run_git(
@@ -477,7 +496,7 @@ def capture_tree(
             "--all",
             "--",
             ".",
-            *exclude_specs,
+            *active_exclude_specs,
             env=env,
             timeout=180,
             extra_config=[*excludes_args, *filter_args],
