@@ -59,54 +59,142 @@ def _session_workflow(
         sp = conn.execute(
             "SELECT batch_id, status FROM spawns WHERE spawn_id = ?", (wid,)
         ).fetchone()
-        if sp is None or sp["status"] not in {"queued", "running"}:
+        if sp is None or sp["status"] != "running":
             return (kind, wid, targets, False)
         wid = str(sp["batch_id"])
     active = _workflow_is_active(conn, kind, wid)
     return (kind, wid, targets, active)
 
 
+def _prune_stale_hook_root(roots: Path, old_ref: str | None) -> None:
+    if old_ref and _SAFE_REF_RE.fullmatch(old_ref):
+        safe_old = old_ref.replace("/", "_")
+        (roots / f"{safe_old}.json").unlink(missing_ok=True)
+
+
 def register_session_hook(
     store: DocketStore,
     *,
-    session_id: str,
+    session_id: str | None = None,
+    role: str | None = None,
+    run_id: str | None = None,
+    milestone_ref: str | None = None,
+    pane_id: str | None = None,
     harness_session_ref: str | None = None,
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Bind a Docket session (and optional native harness session ref) for Stop-hook routing."""
+    """Bind a Docket session (creating a planner session if needed) for Stop-hook routing."""
     clean_ref = (harness_session_ref or "").strip() or None
     now = utc_now()
+    old_ref: str | None = None
     with store.write_tx() as conn:
-        ses = conn.execute(
-            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        if ses is None:
-            raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
-        if clean_ref:
-            conn.execute(
-                "UPDATE sessions SET harness_session_ref = ?, updated_at = ? WHERE session_id = ?",
-                (clean_ref, now, session_id),
-            )
+        if session_id:
+            ses = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if ses is None:
+                raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
+            old_ref = str(ses["harness_session_ref"] or "").strip() or None
+            if clean_ref:
+                conn.execute(
+                    "UPDATE sessions SET harness_session_ref = ?, updated_at = ? WHERE session_id = ?",
+                    (clean_ref, now, session_id),
+                )
+            if pane_id and pane_id.strip():
+                conn.execute(
+                    "UPDATE sessions SET pane_id = ?, updated_at = ? WHERE session_id = ?",
+                    (pane_id.strip(), now, session_id),
+                )
             ses = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
             assert ses is not None
+        elif role == "planner" and run_id:
+            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise NotFoundError("RUN_NOT_FOUND", f"Run {run_id!r} not found.")
+            ms_id: str | None = None
+            if milestone_ref:
+                ms = conn.execute(
+                    "SELECT milestone_id FROM milestones WHERE run_id = ? AND (milestone_id = ? OR code = ?)",
+                    (run_id, milestone_ref, milestone_ref),
+                ).fetchone()
+                if ms is not None:
+                    ms_id = str(ms["milestone_id"])
+            ses = conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                  AND status IN ('pending', 'active', 'idle')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+            if ses is None:
+                session_id = new_id("ses")
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, workflow_kind, workflow_id, milestone_id, role,
+                        agent_name, herdr_name, harness, model, pane_id, harness_session_ref,
+                        generation, status, created_at, updated_at
+                    ) VALUES (?, 'run', ?, ?, 'planner', 'planner', NULL, ?, ?, ?, ?, 1, 'active', ?, ?)
+                    """,
+                    (
+                        session_id,
+                        run_id,
+                        ms_id,
+                        run_row["planner_harness"],
+                        run_row["planner_model"],
+                        (pane_id or "").strip() or None,
+                        clean_ref,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                session_id = str(ses["session_id"])
+                old_ref = str(ses["harness_session_ref"] or "").strip() or None
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET harness_session_ref = COALESCE(?, harness_session_ref),
+                        pane_id = COALESCE(?, pane_id),
+                        updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (clean_ref, (pane_id or "").strip() or None, now, session_id),
+                )
+            ses = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            assert ses is not None
+        else:
+            raise NotFoundError(
+                "SESSION_NOT_FOUND",
+                "session register requires --session-id (or --role planner --run-id).",
+            )
         kind, wid, _, _ = _session_workflow(conn, ses)
-        role = str(ses["role"])
+        eff_role = str(ses["role"])
         agent_name = str(ses["agent_name"])
+        ses_gen = int(ses["generation"])
         effective_ref = str(ses["harness_session_ref"] or "").strip() or None
 
+    assert session_id is not None
     record = {
         "project_root": str(store.project_root),
         "session_id": session_id,
         "harness_session_ref": effective_ref,
+        "generation": ses_gen,
         "workflow_kind": kind,
         "workflow_id": wid,
-        "role": role,
+        "role": eff_role,
         "agent_name": agent_name,
         "updated_at": now,
     }
     roots = ensure_private_dir(hook_roots_dir(state_dir))
+    if old_ref and old_ref != effective_ref:
+        _prune_stale_hook_root(roots, old_ref)
     encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
     keys = [session_id]
     if effective_ref:
@@ -129,7 +217,13 @@ def _find_project_root(start: Path) -> Path | None:
         cur = cur.parent
 
 
-def _active_session_info(project_root: Path, session_id: str) -> dict[str, Any] | None:
+def _active_session_info(
+    project_root: Path,
+    session_id: str,
+    *,
+    expected_generation: int | None = None,
+    expected_ref: str | None = None,
+) -> dict[str, Any] | None:
     db_file = project_root / ".docket" / "v2" / "state.db"
     if not db_file.is_file():
         return None
@@ -140,6 +234,12 @@ def _active_session_info(project_root: Path, session_id: str) -> dict[str, Any] 
         ).fetchone()
         if ses is None or ses["status"] in {"retired", "closed"}:
             return None
+        if expected_generation is not None and int(ses["generation"]) != int(expected_generation):
+            return None
+        if expected_ref is not None:
+            cur_ref = str(ses["harness_session_ref"] or "").strip()
+            if cur_ref and cur_ref != expected_ref:
+                return None
         kind, wid, _, active = _session_workflow(conn, ses)
         if not active:
             return None
@@ -171,11 +271,15 @@ def resolve_hook_target(
         except ValueError:
             payload = {}
 
-    candidate_refs: list[str] = []
+    if payload.get("stop_hook_active") is True:
+        return None
+
+    payload_refs: list[str] = []
     for k in ("session_id", "thread_id", "conversation_id", "sessionId", "conversationId"):
         val = str(payload.get(k) or "").strip()
-        if val and val not in candidate_refs:
-            candidate_refs.append(val)
+        if val and val not in payload_refs:
+            payload_refs.append(val)
+    env_refs: list[str] = []
     for ek in (
         "DOCKET_SESSION_ID",
         "CLAUDE_CODE_SESSION_ID",
@@ -183,12 +287,15 @@ def resolve_hook_target(
         "ANTIGRAVITY_CONVERSATION_ID",
     ):
         val = str(env_map.get(ek) or "").strip()
-        if val and val not in candidate_refs:
-            candidate_refs.append(val)
+        if val and val not in env_refs and val not in payload_refs:
+            env_refs.append(val)
+
+    # When stdin payload supplies an explicit native session/thread id, do not bleed unrelated pane env refs.
+    ordered_refs = payload_refs if payload_refs else env_refs
 
     roots = hook_roots_dir(state_dir)
     if roots.is_dir():
-        for ref in candidate_refs:
+        for ref in ordered_refs:
             if not _SAFE_REF_RE.fullmatch(ref):
                 continue
             mapping = roots / f"{ref}.json"
@@ -200,15 +307,25 @@ def resolve_hook_target(
                 continue
             p_root = Path(str(rec.get("project_root") or "")).resolve()
             ses_id = str(rec.get("session_id") or "").strip()
+            rec_gen = rec.get("generation")
+            is_native_alias = ref != ses_id
             if ses_id:
-                hit = _active_session_info(p_root, ses_id)
+                hit = _active_session_info(
+                    p_root,
+                    ses_id,
+                    expected_generation=int(rec_gen) if rec_gen is not None else None,
+                    expected_ref=ref if is_native_alias else None,
+                )
                 if hit is not None:
                     return hit
 
-    # Fallback: walk workspacePaths[0] or cwd for local .docket/v2/state.db.
+    # Fallback: walk payload.cwd, workspacePaths[0], or cwd for local .docket/v2/state.db.
     start_path = Path(cwd).resolve()
+    payload_cwd = payload.get("cwd")
     ws_paths = payload.get("workspacePaths")
-    if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+    if isinstance(payload_cwd, str) and Path(payload_cwd).is_dir():
+        start_path = Path(payload_cwd).resolve()
+    elif isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
         ws_candidate = Path(ws_paths[0])
         if ws_candidate.is_dir():
             start_path = ws_candidate.resolve()
@@ -219,7 +336,7 @@ def resolve_hook_target(
     store = DocketStore(project_root)
 
     with store.read_tx() as conn:
-        for ref in candidate_refs:
+        for ref in ordered_refs:
             row = conn.execute(
                 """
                 SELECT session_id FROM sessions
@@ -235,7 +352,7 @@ def resolve_hook_target(
                     return hit
 
         env_role = str(env_map.get("DOCKET_ROLE") or "").strip()
-        if env_role and not candidate_refs:
+        if env_role and not ordered_refs:
             rows = conn.execute(
                 """
                 SELECT session_id FROM sessions
@@ -244,10 +361,13 @@ def resolve_hook_target(
                 """,
                 (env_role,),
             ).fetchall()
+            active_hits: list[dict[str, Any]] = []
             for r in rows:
                 hit = _active_session_info(project_root, str(r["session_id"]))
                 if hit is not None:
-                    return hit
+                    active_hits.append(hit)
+            if len(active_hits) == 1:
+                return active_hits[0]
 
     return None
 
@@ -292,6 +412,11 @@ def watch_for_wake(
             if eff_id is not None:
                 clauses.append("workflow_id = ?")
                 params.append(eff_id)
+            if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"]:
+                clauses.append("milestone_id = ?")
+                params.append(str(ses_row["milestone_id"]))
+            if ses_row is not None and cursor == 0 and int(ses_row["last_seen_event_id"] or 0) > 0:
+                params[0] = int(ses_row["last_seen_event_id"])
             sql = (
                 "SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type, "
                 "target_role, payload_json, created_at FROM events "
@@ -318,7 +443,7 @@ def watch_for_wake(
                         """,
                         (ev_id, session_id, ses_gen),
                     ).fetchone()
-                    if dlv is not None and dlv["status"] == "picked_up":
+                    if dlv is not None and dlv["status"] in {"started", "picked_up"}:
                         continue
                     if dlv is not None:
                         existing_dlv_id = str(dlv["delivery_id"])
@@ -342,24 +467,30 @@ def watch_for_wake(
 
         if matched_ev is not None:
             dlv_id = existing_dlv_id
-            if session_id is not None and dlv_id is None:
-                banner_tmp = (
-                    f"[docket wake] {matched_ev['event_type']} "
-                    f"({matched_ev['workflow_kind']}:{matched_ev['workflow_id']} event={matched_ev['event_id']})"
-                )
-                sha = store.put_blob(banner_tmp)
-                dlv_id = new_id("dlv")
+            if session_id is not None:
                 now = utc_now()
-                with store.write_tx() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO deliveries (
-                            delivery_id, event_id, session_id, generation, payload_blob_sha256,
-                            method, status, attempt, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 'stop_hook', 'sent', 1, ?, ?)
-                        """,
-                        (dlv_id, matched_ev["event_id"], session_id, ses_gen, sha, now, now),
+                if dlv_id is None:
+                    banner_tmp = (
+                        f"[docket wake] {matched_ev['event_type']} "
+                        f"({matched_ev['workflow_kind']}:{matched_ev['workflow_id']} event={matched_ev['event_id']})"
                     )
+                    sha = store.put_blob(banner_tmp)
+                    new_dlv_id = new_id("dlv")
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO deliveries (
+                                delivery_id, event_id, session_id, generation, payload_blob_sha256,
+                                method, status, attempt, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, 'stop_hook', 'sent', 1, ?, ?)
+                            """,
+                            (new_dlv_id, matched_ev["event_id"], session_id, ses_gen, sha, now, now),
+                        )
+                        row_d = conn.execute(
+                            "SELECT delivery_id FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = ?",
+                            (matched_ev["event_id"], session_id, ses_gen),
+                        ).fetchone()
+                        dlv_id = str(row_d["delivery_id"]) if row_d is not None else new_dlv_id
             ack_hint = (
                 f" | ack: docket ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
                 if (session_id and dlv_id)
@@ -412,6 +543,11 @@ def ack_pickup(
         ).fetchone()
         if ses is None:
             raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
+        if ses["status"] in {"retired", "closed"}:
+            raise ConflictError(
+                "SESSION_INACTIVE",
+                f"Session {session_id!r} is {ses['status']!r} and cannot acknowledge deliveries.",
+            )
         if dlv["session_id"] != session_id:
             raise ConflictError(
                 "SESSION_MISMATCH",
@@ -431,6 +567,10 @@ def ack_pickup(
         conn.execute(
             "UPDATE deliveries SET status = 'picked_up', updated_at = ? WHERE delivery_id = ?",
             (now, delivery_id),
+        )
+        conn.execute(
+            "UPDATE sessions SET last_seen_event_id = MAX(last_seen_event_id, ?), updated_at = ? WHERE session_id = ?",
+            (int(dlv["event_id"]), now, session_id),
         )
         conn.execute(
             "UPDATE sessions SET status = 'active', updated_at = ? WHERE session_id = ? AND status IN ('pending', 'idle')",

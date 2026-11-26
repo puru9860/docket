@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from .auth import authorize
-from .common import canonical_json, new_id, utc_now
+from .common import canonical_json, new_id, normalize_herdr_name, utc_now
 from .errors import ConflictError, NotFoundError, ValidationError
 from .storage import DocketStore
 
@@ -57,6 +57,8 @@ class CollabEngine:
         run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if run_row is None:
             raise NotFoundError("RUN_NOT_FOUND", f"Run {run_id!r} not found.")
+        if run_row["status"] != "active":
+            raise ConflictError("RUN_NOT_ACTIVE", f"Run {run_id!r} is {run_row['status']!r}.")
         ms_id: str | None = None
         if milestone_ref is not None:
             ms_row = conn.execute(
@@ -173,18 +175,21 @@ class CollabEngine:
                 ),
             )
             for p in norm_parts:
+                ses_id = new_id("ses")
+                herdr_name = normalize_herdr_name(f"{p['name']}-{ses_id[-6:]}")
                 conn.execute(
                     """
                     INSERT INTO sessions (
                         session_id, workflow_kind, workflow_id, milestone_id, role,
-                        agent_name, harness, model, generation, status, created_at, updated_at
-                    ) VALUES (?, 'discuss', ?, ?, 'participant', ?, ?, ?, 1, 'pending', ?, ?)
+                        agent_name, herdr_name, harness, model, generation, status, created_at, updated_at
+                    ) VALUES (?, 'discuss', ?, ?, 'participant', ?, ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (
-                        new_id("ses"),
+                        ses_id,
                         conv_id,
                         m_id,
                         p["name"],
+                        herdr_name,
                         p["harness"],
                         p["model"],
                         now,
@@ -257,6 +262,24 @@ class CollabEngine:
             if conv["status"] != "open":
                 raise ConflictError("DISCUSSION_CLOSED", f"Discussion {conversation_id!r} is {conv['status']!r}.")
 
+            cur_round = int(conv["round_number"])
+            max_rounds = int(conv["max_rounds"])
+            if cur_round > max_rounds:
+                raise ConflictError(
+                    "ROUND_CAP_REACHED",
+                    f"Discussion {conversation_id!r} has reached max_rounds={max_rounds}; conclude or amend.",
+                )
+            if reply_to_seq is not None:
+                ref_row = conn.execute(
+                    "SELECT 1 FROM messages WHERE conversation_id = ? AND seq = ?",
+                    (conversation_id, int(reply_to_seq)),
+                ).fetchone()
+                if ref_row is None:
+                    raise ValidationError(
+                        "INVALID_REPLY_SEQ",
+                        f"reply_to_seq={reply_to_seq} does not exist in conversation {conversation_id!r}.",
+                    )
+
             parts = json.loads(conv["participants_json"])
             names = [p["name"] for p in parts]
             if sender not in names:
@@ -290,6 +313,7 @@ class CollabEngine:
             )
             cur_round = int(conv["round_number"])
             new_round = cur_round + (1 if wrapped else 0)
+            cap_reached = new_round > max_rounds
             now = utc_now()
             msg_id = new_id("msg")
             conn.execute(
@@ -328,15 +352,38 @@ class CollabEngine:
                 """,
                 (chosen_next, new_round, canonical_json(dissent), new_rev, now, conversation_id),
             )
-            event_id = self.store.emit_event(
-                conn,
-                "discuss",
-                conversation_id,
-                "discuss.message_posted",
-                milestone_id=conv["milestone_id"],
-                target_role=chosen_next,
-                payload={"seq": seq, "sender": sender, "kind": kind, "floor_holder": chosen_next},
+            conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'picked_up', updated_at = ?
+                WHERE status IN ('sent', 'started')
+                  AND session_id IN (
+                      SELECT session_id FROM sessions
+                      WHERE workflow_kind = 'discuss' AND workflow_id = ? AND agent_name = ?
+                  )
+                """,
+                (now, conversation_id, sender),
             )
+            if cap_reached:
+                event_id = self.store.emit_event(
+                    conn,
+                    "discuss",
+                    conversation_id,
+                    "discuss.round_cap",
+                    milestone_id=conv["milestone_id"],
+                    target_role="planner",
+                    payload={"seq": seq, "round_number": cur_round, "max_rounds": max_rounds},
+                )
+            else:
+                event_id = self.store.emit_event(
+                    conn,
+                    "discuss",
+                    conversation_id,
+                    "discuss.message_posted",
+                    milestone_id=conv["milestone_id"],
+                    target_role=chosen_next,
+                    payload={"seq": seq, "sender": sender, "kind": kind, "floor_holder": chosen_next},
+                )
             return {
                 "conversation_id": conversation_id,
                 "message_id": msg_id,
@@ -344,6 +391,7 @@ class CollabEngine:
                 "round_number": cur_round,
                 "next_round_number": new_round,
                 "floor_holder": chosen_next,
+                "round_cap_reached": cap_reached,
                 "revision": new_rev,
                 "event_id": event_id,
             }
@@ -558,18 +606,20 @@ class CollabEngine:
                 spawn_status = "running" if is_running else "queued"
                 ses_status = "active" if is_running else "pending"
                 ses_id = new_id("ses")
+                herdr_name = normalize_herdr_name(f"{item['worker_name']}-{ses_id[-6:]}")
                 conn.execute(
                     """
                     INSERT INTO sessions (
                         session_id, workflow_kind, workflow_id, milestone_id, role,
-                        agent_name, harness, model, generation, status, created_at, updated_at
-                    ) VALUES (?, 'spawn', ?, ?, 'spawn_worker', ?, ?, ?, 1, ?, ?, ?)
+                        agent_name, herdr_name, harness, model, generation, status, created_at, updated_at
+                    ) VALUES (?, 'spawn', ?, ?, 'spawn_worker', ?, ?, ?, ?, 1, ?, ?, ?)
                     """,
                     (
                         ses_id,
                         spawn_id,
                         m_id,
                         item["worker_name"],
+                        herdr_name,
                         item["harness"],
                         item["model"],
                         ses_status,
@@ -580,15 +630,16 @@ class CollabEngine:
                 conn.execute(
                     """
                     INSERT INTO spawns (
-                        spawn_id, batch_id, run_id, milestone_id, phase, worker_name,
+                        spawn_id, batch_id, seq, run_id, milestone_id, phase, worker_name,
                         harness, model, write_policy, wake_mode, max_parallel,
                         brief_blob_sha256, output_path, status, session_id, revision,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         spawn_id,
                         batch_id,
+                        max_spawn_num,
                         r_id,
                         m_id,
                         linked_phase,
@@ -685,11 +736,15 @@ class CollabEngine:
                 "UPDATE sessions SET status = 'closed', updated_at = ?, closed_at = ? WHERE session_id = ?",
                 (now, now, sp["session_id"]),
             )
+            conn.execute(
+                "UPDATE deliveries SET status = 'picked_up', updated_at = ? WHERE session_id = ? AND status IN ('sent', 'started')",
+                (now, sp["session_id"]),
+            )
 
             batch_id = str(sp["batch_id"])
             promoted_id: str | None = None
             nxt = conn.execute(
-                "SELECT * FROM spawns WHERE batch_id = ? AND status = 'queued' ORDER BY spawn_id LIMIT 1",
+                "SELECT * FROM spawns WHERE batch_id = ? AND status = 'queued' ORDER BY seq, created_at, rowid LIMIT 1",
                 (batch_id,),
             ).fetchone()
             if nxt is not None:
@@ -795,7 +850,7 @@ class CollabEngine:
     def get_spawn_batch(self, batch_id: str) -> dict[str, Any]:
         with self.store.read_tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM spawns WHERE batch_id = ? ORDER BY spawn_id", (batch_id,)
+                "SELECT * FROM spawns WHERE batch_id = ? ORDER BY seq, created_at, rowid", (batch_id,)
             ).fetchall()
         if not rows:
             raise NotFoundError("SPAWN_BATCH_NOT_FOUND", f"Spawn batch {batch_id!r} not found.")

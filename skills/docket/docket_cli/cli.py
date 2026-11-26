@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from typing import Any, Sequence
 
@@ -126,7 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("version", parents=[common], help="Show Docket V2 version")
-    sub.add_parser("init", parents=[common], help="Initialize .docket/v2 SQLite WAL store")
+    p_init = sub.add_parser("init", parents=[common], help="Initialize .docket/v2 SQLite WAL store")
+    p_init.add_argument(
+        "--authority-mode",
+        default="planner-proxy",
+        choices=["planner-proxy", "direct-ui", "os-isolated"],
+    )
     sub.add_parser("db-info", parents=[common], help="Inspect .docket/v2 store metadata")
 
     p_status = sub.add_parser("status", parents=[common], help="Show workflow snapshot")
@@ -278,6 +284,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--milestone", required=True)
     p_diff.add_argument("--round", type=int, dest="round_number")
 
+    p_evid = sub.add_parser("evidence", parents=[common], help="Show verify logs and fix-gate evidence")
+    p_evid.add_argument("--run-id", required=True)
+    p_evid.add_argument("--milestone", required=True)
+    p_evid.add_argument("--round", type=int, dest="round_number")
+
     p_probe = sub.add_parser("probe-baseline", parents=[common], help="Run command on isolated baseline tree")
     p_probe.add_argument("--run-id", required=True)
     p_probe.add_argument("--milestone", required=True)
@@ -320,11 +331,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_la.add_argument("--path", action="append", required=True, dest="paths")
     p_la.add_argument("--rationale", required=True)
     p_la.add_argument("--failure-signature", default="")
-    p_la.add_argument(
-        "--authority-mode",
-        default="planner-proxy",
-        choices=["planner-proxy", "direct-ui", "os-isolated"],
-    )
 
     p_ll = lim_sub.add_parser("list", parents=[common])
     p_ll.add_argument("--include-retired", action="store_true")
@@ -332,11 +338,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr = lim_sub.add_parser("retire", parents=[common])
     p_lr.add_argument("--limitation", required=True)
     p_lr.add_argument("--reason", required=True)
-    p_lr.add_argument(
-        "--authority-mode",
-        default="planner-proxy",
-        choices=["planner-proxy", "direct-ui", "os-isolated"],
-    )
 
     # discuss
     p_disc = sub.add_parser("discuss", parents=[common], help="Peer discussions")
@@ -480,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cond = sub.add_parser("conduct", parents=[common], help="Run foreground Herdr delivery and idle fallback loop")
     p_cond.add_argument("--once", action="store_true")
-    p_cond.add_argument("--after", type=int, default=0)
+    p_cond.add_argument("--after", type=int, default=None)
     p_cond.add_argument("--max-steps", type=int, default=20)
     p_cond.add_argument("--poll-interval", type=float, default=0.2)
     p_cond.add_argument("--timeout", type=float)
@@ -502,7 +503,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ses = sub.add_parser("session", parents=[common], help="Manage hook registration for live sessions")
     ses_sub = p_ses.add_subparsers(dest="subcmd", required=True)
     p_sreg = ses_sub.add_parser("register", parents=[common])
-    p_sreg.add_argument("--session-id", required=True)
+    p_sreg.add_argument("--session-id")
+    p_sreg.add_argument("--role")
+    p_sreg.add_argument("--run-id")
+    p_sreg.add_argument("--milestone")
+    p_sreg.add_argument("--pane-id")
     p_sreg.add_argument("--harness-session-ref")
 
     return parser
@@ -524,20 +529,60 @@ def _extract_contract_spec(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
+    explicit = getattr(args, "caller", None)
+    env_caller = os.environ.get("DOCKET_CALLER", "").strip()
+    env_role = os.environ.get("DOCKET_ROLE", "").strip()
+    env_session_id = os.environ.get("DOCKET_SESSION_ID", "").strip()
+
+    if env_session_id and store.db_path.is_file() and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch"}:
+        with store.read_tx() as conn:
+            ses = conn.execute(
+                "SELECT role, status FROM sessions WHERE session_id = ?",
+                (env_session_id,),
+            ).fetchone()
+        if ses is not None:
+            if ses["status"] in {"retired", "closed"}:
+                from .errors import AuthError
+
+                raise AuthError(
+                    "SESSION_RETIRED",
+                    f"Bound session {env_session_id!r} is {ses['status']!r} and can no longer execute commands.",
+                )
+            bound_role = str(ses["role"])
+            requested = (explicit or env_caller or env_role or bound_role).strip()
+            if requested != bound_role:
+                from .errors import AuthError
+
+                raise AuthError(
+                    "CALLER_MISMATCH",
+                    f"Bound session {env_session_id!r} has role {bound_role!r}, cannot act as {requested!r}.",
+                )
+            return bound_role
+
+    if explicit:
+        return str(explicit)
+    if env_caller:
+        return env_caller
+    if env_role:
+        return env_role
+    return "planner"
+
+
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
     if args.cmd == "version":
         return {"version": VERSION, "schema_version": SCHEMA_VERSION}
 
     project_arg = getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))
-    caller = getattr(args, "caller", os.environ.get("DOCKET_CALLER", "planner"))
-    request_id = getattr(args, "request_id", None)
-    user_instruction = getattr(args, "user_instruction", None)
-
     store = DocketStore(Path(project_arg).resolve())
     if args.cmd == "init":
-        return store.init_db()
+        return store.init_db(authority_mode=args.authority_mode)
     if args.cmd == "db-info":
         return store.db_info()
+
+    caller = _resolve_caller(args, store)
+    request_id = getattr(args, "request_id", None)
+    user_instruction = getattr(args, "user_instruction", None)
 
     engine = DocketEngine(store, feedback_state_dir=resolve_state_dir())
     collab = CollabEngine(store)
@@ -720,6 +765,13 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             round_number=args.round_number,
         )
 
+    if args.cmd == "evidence":
+        return engine.get_round_evidence(
+            args.run_id,
+            args.milestone,
+            round_number=args.round_number,
+        )
+
     if args.cmd == "probe-baseline":
         return engine.probe_milestone_baseline(
             args.run_id,
@@ -774,7 +826,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 rationale=args.rationale,
                 failure_signature=args.failure_signature,
                 user_instruction=user_instruction,
-                authority_mode=args.authority_mode,
                 request_id=request_id,
             )
         if args.subcmd == "list":
@@ -785,7 +836,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 args.limitation,
                 reason=args.reason,
                 user_instruction=user_instruction,
-                authority_mode=args.authority_mode,
                 request_id=request_id,
             )
 
@@ -969,7 +1019,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         )
 
     if args.cmd == "doctor":
-        return run_doctor(store, test_wake=args.test_wake, config_dir=resolve_config_dir())
+        res = run_doctor(store, test_wake=args.test_wake, config_dir=resolve_config_dir())
+        return {"__exit_code__": 0 if res.get("ok") else 1, **res}
 
     if args.cmd == "conduct":
         conductor = Conductor(
@@ -978,10 +1029,15 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             config_dir=resolve_config_dir(),
             state_dir=resolve_state_dir(),
         )
+        after_cursor = (
+            args.after
+            if args.after is not None
+            else int(store.get_meta("conductor_cursor", "0") or "0")
+        )
         if args.once:
-            return conductor.step(after_event_id=args.after)
+            return conductor.step(after_event_id=after_cursor)
         return conductor.run_loop(
-            after_event_id=args.after,
+            after_event_id=after_cursor,
             max_steps=args.max_steps,
             poll_interval=args.poll_interval,
             timeout=args.timeout,
@@ -1031,6 +1087,10 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         return register_session_hook(
             store,
             session_id=args.session_id,
+            role=args.role,
+            run_id=args.run_id,
+            milestone_ref=args.milestone,
+            pane_id=args.pane_id,
             harness_session_ref=args.harness_session_ref,
             state_dir=resolve_state_dir(),
         )
@@ -1063,4 +1123,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(exc.to_dict(), indent=2, ensure_ascii=False), file=sys.stderr)
         else:
             print(f"error [{exc.code}]: {exc.message}", file=sys.stderr)
+        return 1
+    except sqlite3.OperationalError as exc:
+        err = DocketError("DB_ERROR", str(exc))
+        if as_json:
+            print(json.dumps(err.to_dict(), indent=2, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"error [{err.code}]: {err.message}", file=sys.stderr)
         return 1

@@ -211,16 +211,24 @@ def detect_environment(
     }
 
 
+def _one_line(text: str, limit: int = 96) -> str:
+    collapsed = " ".join(str(text or "").split())
+    return (collapsed[: limit - 3] + "...") if len(collapsed) > limit else collapsed
+
+
 def render_catalog_summary(config_dir: Path | str | None = None) -> str:
     """Return a concise <= 12-line capability summary (zero CLI flags or shell quirks)."""
     cat = load_catalog(config_dir)
     lines: list[str] = []
     for name in sorted(cat["harnesses"])[:5]:
-        lines.append(f"- harness: {name}")
+        lines.append(f"- harness: {_one_line(name, 40)}")
     for mid in sorted(cat["models"])[:7]:
         m = cat["models"][mid]
         use = m.get("when_to_use") or ", ".join(m.get("capabilities") or [])
-        lines.append(f"- {mid} [{m.get('harness', '?')}, {m.get('tier', 'standard')}]: {use}".rstrip(": "))
+        line = f"- {_one_line(mid, 40)} [{_one_line(m.get('harness', '?'), 20)}, {_one_line(m.get('tier', 'standard'), 20)}]"
+        if use:
+            line += f": {_one_line(use, 80)}"
+        lines.append(line)
     if not lines:
         return "(catalog empty; ask user before adding entries with `docket catalog set-harness|set-model`)"
     return "\n".join(lines[:12])

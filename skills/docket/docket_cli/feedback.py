@@ -117,6 +117,7 @@ def record_decision_feedback(
         records.append(append_feedback(rec, state_dir=state_dir))
 
     if verdict == "approve":
+        cls_outcome = "clean_pass" if round_num == 0 else "corrected_pass"
         records.append(
             append_feedback(
                 {
@@ -125,7 +126,24 @@ def record_decision_feedback(
                     "milestone": milestone_code,
                     "round": round_num,
                     "verdict": "approve",
-                    "classification": "clean_pass",
+                    "classification": cls_outcome,
+                    "model": b_model,
+                    "role": "builder",
+                    "reviewer_model": r_model,
+                },
+                state_dir=state_dir,
+            )
+        )
+    elif verdict in {"changes_requested", "escalated"} and round_num == 1:
+        records.append(
+            append_feedback(
+                {
+                    "origin": "review_outcome",
+                    "run": run_id,
+                    "milestone": milestone_code,
+                    "round": round_num,
+                    "verdict": verdict,
+                    "classification": "round_rejected",
                     "model": b_model,
                     "role": "builder",
                     "reviewer_model": r_model,
@@ -168,6 +186,8 @@ def model_scorecards(*, state_dir: Path | str | None = None) -> dict[str, dict[s
                 "v1_records": 0,
                 "v2_records": 0,
                 "clean_passes": 0,
+                "corrected_passes": 0,
+                "round_rejections": 0,
                 "model_gap_defects": 0,
                 "plan_gap_notes": 0,
                 "total_tokens": 0,
@@ -175,19 +195,19 @@ def model_scorecards(*, state_dir: Path | str | None = None) -> dict[str, dict[s
             },
         )
 
-    for rec in records:
+    usage_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+    for idx, rec in enumerate(records):
         is_v2 = rec.get("version") == "v2"
         run_ref = rec.get("run") or rec.get("run_id")
 
         if rec.get("origin") == "usage" and isinstance(rec.get("by_model"), dict):
-            for mid, usage in rec["by_model"].items():
-                if not isinstance(usage, dict):
-                    continue
-                c = bucket(str(mid))
-                c["v2_records" if is_v2 else "v1_records"] += 1
-                c["total_tokens"] += int(usage.get("total", 0) or 0)
-                if run_ref:
-                    c["runs"].add(str(run_ref))
+            snap_key_id = str(
+                rec.get("session_id")
+                or rec.get("harness_session_ref")
+                or rec.get("transcript")
+                or f"idx_{idx}"
+            )
+            usage_snapshots[(str(run_ref or ""), snap_key_id)] = rec
             continue
 
         mid = str(rec.get("model") or "").strip()
@@ -204,14 +224,31 @@ def model_scorecards(*, state_dir: Path | str | None = None) -> dict[str, dict[s
             c["plan_gap_notes"] += 1
         elif cls == "clean_pass":
             c["clean_passes"] += 1
+        elif cls == "corrected_pass":
+            c["corrected_passes"] += 1
+        elif cls == "round_rejected":
+            c["round_rejections"] += 1
+
+    for rec in usage_snapshots.values():
+        is_v2 = rec.get("version") == "v2"
+        run_ref = rec.get("run") or rec.get("run_id")
+        for mid, usage in (rec.get("by_model") or {}).items():
+            if not isinstance(usage, dict):
+                continue
+            c = bucket(str(mid))
+            c["v2_records" if is_v2 else "v1_records"] += 1
+            c["total_tokens"] += int(usage.get("total", 0) or 0)
+            if run_ref:
+                c["runs"].add(str(run_ref))
 
     out: dict[str, dict[str, Any]] = {}
     for mid in sorted(cards):
         c = dict(cards[mid])
         runs = sorted(c.pop("runs"))
         passes = c["clean_passes"]
+        rej = c["round_rejections"]
         defects = c["model_gap_defects"]
-        denom = passes + defects
+        denom = (passes + rej) if rej > 0 else (passes + defects)
         c["run_count"] = len(runs)
         c["first_pass_rate"] = round(passes / denom, 3) if denom else None
         out[mid] = c

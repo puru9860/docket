@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Callable
 
-from .catalog import load_catalog, resolve_config_dir
+from .catalog import detect_environment, load_catalog, resolve_config_dir
 from .common import new_id, normalize_herdr_name, utc_now
 from .errors import DocketError, NotFoundError
 from .storage import DocketStore
@@ -120,19 +120,37 @@ class HerdrClient:
         return self._call("pane", "close", pane_id)
 
 
+def _strip_model_flags(args: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in {"-m", "--model"}:
+            skip_next = True
+            continue
+        if token.startswith("-m=") or token.startswith("--model="):
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
 def build_launch_args(
     harness: str,
     model: str | None = None,
     *,
     config_dir: Path | str | None = None,
+    rc_files: list[Path] | None = None,
 ) -> list[str]:
-    """Assemble interactive CLI flags in the launcher; opencode gets --auto automatically."""
+    """Assemble interactive CLI flags in the launcher; opencode gets --auto without --model."""
     clean_harness = (harness or "").strip().lower()
     cat = load_catalog(config_dir)
     h_cfg = cat["harnesses"].get(clean_harness) or {}
+    has_launch_args = "launch_args" in h_cfg
     raw_args = [str(a) for a in (h_cfg.get("launch_args") or [])]
 
-    if not raw_args:
+    if not has_launch_args:
         cfg_file = resolve_config_dir(config_dir) / "config.json"
         if cfg_file.is_file():
             try:
@@ -142,19 +160,34 @@ def build_launch_args(
             except (OSError, ValueError):
                 pass
 
-    quirks = h_cfg.get("alias_quirks") or {}
-    if clean_harness == "codex" and quirks.get("already_passes_yolo", True):
+    if "alias_quirks" in h_cfg and isinstance(h_cfg.get("alias_quirks"), dict):
+        quirks = h_cfg["alias_quirks"]
+    else:
+        quirks = detect_environment(rc_files=rc_files, config_dir=config_dir)["detected_quirks"].get(clean_harness, {})
+
+    if clean_harness == "codex" and quirks.get("already_passes_yolo", False):
         raw_args = [a for a in raw_args if a != "--yolo"]
-    elif clean_harness == "agy" and quirks.get("already_passes_skip_permissions", True):
+    elif clean_harness == "agy" and quirks.get("already_passes_skip_permissions", False):
         raw_args = [a for a in raw_args if a != "--dangerously-skip-permissions"]
     elif clean_harness == "opencode" and not quirks.get("already_passes_auto", False):
         if "--auto" not in raw_args:
             raw_args.insert(0, "--auto")
 
+    effort_flag = str(h_cfg.get("effort_flag") or "").strip()
+    default_effort = str(h_cfg.get("default_effort") or "").strip()
+    if effort_flag and default_effort and effort_flag not in raw_args:
+        raw_args.extend([effort_flag, default_effort])
+
     if model and model.strip():
         clean_model = model.strip()
-        model_flag = "-m" if clean_harness == "codex" else "--model"
-        if model_flag not in raw_args and "-m" not in raw_args and "--model" not in raw_args:
+        if clean_harness == "opencode":
+            explicit_flag = str(h_cfg.get("model_flag") or "").strip()
+            if explicit_flag:
+                raw_args = _strip_model_flags(raw_args)
+                raw_args.extend([explicit_flag, clean_model])
+        else:
+            model_flag = str(h_cfg.get("model_flag") or ("-m" if clean_harness == "codex" else "--model")).strip()
+            raw_args = _strip_model_flags(raw_args)
             raw_args.extend([model_flag, clean_model])
 
     return raw_args
@@ -182,45 +215,56 @@ def deliver_to_session(
         raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
 
     agent_name = str(ses["agent_name"])
-    herdr_name = normalize_herdr_name(agent_name)
-    pane_id = ses["pane_id"]
+    herdr_name = str(ses["herdr_name"] or "").strip() or normalize_herdr_name(agent_name)
     generation = int(ses["generation"])
 
     # Slow I/O (blob write) runs BEFORE write_tx().
     payload_sha = store.put_blob(payload_text)
-    delivery_id = new_id("dlv")
+    new_delivery_id = new_id("dlv")
     now = utc_now()
 
     with store.write_tx() as conn:
         conn.execute(
             """
-            INSERT INTO deliveries (
+            INSERT OR IGNORE INTO deliveries (
                 delivery_id, event_id, session_id, generation, payload_blob_sha256,
                 method, status, attempt, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)
             """,
-            (delivery_id, event_id, session_id, generation, payload_sha, method, now, now),
+            (new_delivery_id, event_id, session_id, generation, payload_sha, method, now, now),
         )
+        row = conn.execute(
+            """
+            SELECT delivery_id, status FROM deliveries
+            WHERE event_id = ? AND session_id = ? AND generation = ?
+            """,
+            (event_id, session_id, generation),
+        ).fetchone()
+        assert row is not None
+        delivery_id = str(row["delivery_id"])
+        if row["status"] == "picked_up":
+            return {
+                "delivery_id": delivery_id,
+                "event_id": event_id,
+                "session_id": session_id,
+                "agent_name": agent_name,
+                "generation": generation,
+                "status": "picked_up",
+                "turn_confirmed": True,
+                "error_text": None,
+            }
 
     final_status = "sent"
     error_text: str | None = None
     turn_confirmed = False
-    pane_excerpt = ""
 
     try:
-        herdr.prompt_agent(herdr_name, payload_text)
+        herdr.prompt_agent(herdr_name, payload_text, wait_working=True, timeout_ms=2500)
         try:
             info = herdr.get_agent(herdr_name)
             turn_confirmed = _agent_is_busy(info)
         except HerdrError:
             turn_confirmed = False
-        if not turn_confirmed and pane_id:
-            try:
-                pane_excerpt = herdr.read_pane(str(pane_id), lines=15)
-                if "thinking" in pane_excerpt.lower() or "working" in pane_excerpt.lower():
-                    turn_confirmed = True
-            except HerdrError:
-                pass
         final_status = "started" if turn_confirmed else "sent"
     except HerdrError as exc:
         final_status = "failed"
@@ -228,9 +272,14 @@ def deliver_to_session(
 
     with store.write_tx() as conn:
         conn.execute(
-            "UPDATE deliveries SET status = ?, error_text = ?, updated_at = ? WHERE delivery_id = ?",
+            """
+            UPDATE deliveries SET status = ?, error_text = ?, updated_at = ?
+            WHERE delivery_id = ? AND status != 'picked_up'
+            """,
             (final_status, error_text, utc_now(), delivery_id),
         )
+        cur_row = conn.execute("SELECT status FROM deliveries WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        cur_status = str(cur_row["status"]) if cur_row is not None else final_status
 
     return {
         "delivery_id": delivery_id,
@@ -238,7 +287,7 @@ def deliver_to_session(
         "session_id": session_id,
         "agent_name": agent_name,
         "generation": generation,
-        "status": final_status,
-        "turn_confirmed": turn_confirmed,
+        "status": cur_status,
+        "turn_confirmed": turn_confirmed or cur_status == "picked_up",
         "error_text": error_text,
     }

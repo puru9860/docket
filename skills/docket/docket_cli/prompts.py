@@ -82,12 +82,14 @@ def render_builder_prompt(
     model_id: str | None = None,
     config_dir: Path | str | None = None,
     state_dir: Path | str | None = None,
+    cli_prefix: str = "docket",
 ) -> str:
     """Render a compact initial (~2-4 KB) or delta (~0.8-1.5 KB) builder prompt."""
     run, ms = _find_run_and_milestone(engine, run_id, milestone_ref)
     ctr = _active_contract(ms)
     code = ms["code"]
     effective_model = model_id or ms.get("builder_model")
+    cmd_root = (cli_prefix or "docket").strip()
 
     if delta:
         rounds = ms.get("rounds") or []
@@ -105,6 +107,11 @@ def render_builder_prompt(
         ]
         if ctr.get("is_post_freeze_amendment"):
             lines.append(f"[POST-FREEZE AMENDMENT] {ctr.get('amendment_reason') or 'Contract updated'}")
+            lines.append("Amended Criteria:")
+            for cr in ctr["criteria"][:8]:
+                lines.append(f"- {cr['criterion_id']} ({cr['kind']}): {cr['description']} | {cr['boundary_check']}")
+            if ctr.get("verify_cmds"):
+                lines.append(f"Amended Verify: {'; '.join(ctr['verify_cmds'][:4])}")
         lines.append("")
         lines.append("## Active Findings (fix each once or dispute)")
         if active_findings:
@@ -118,8 +125,8 @@ def render_builder_prompt(
             [
                 "",
                 "## Next Command",
-                f"- Submit fix: `docket submit --run-id {run_id} --milestone {code} --capture-git --run-verify --summary \"...\"`",
-                f"- Dispute under limitation: `docket dispute --run-id {run_id} --milestone {code} --finding F# --limitation L#`",
+                f"- Submit fix: `{cmd_root} submit --run-id {run_id} --milestone {code} --capture-git --run-verify --summary \"...\"`",
+                f"- Dispute under limitation: `{cmd_root} dispute --run-id {run_id} --milestone {code} --finding F# --limitation L#`",
             ]
         )
         return "\n".join(lines).strip() + "\n"
@@ -133,7 +140,8 @@ def render_builder_prompt(
     lines.extend(["", "## 1. Contract", f"Summary: {ctr['summary']}", "Criteria:"])
     for cr in ctr["criteria"]:
         sup = f" [supersedes {cr['supersedes_limitation_id']}]" if cr.get("supersedes_limitation_id") else ""
-        lines.append(f"- {cr['criterion_id']} ({cr['kind']}){sup}: {cr['description']} | Check: {cr['boundary_check']}")
+        chk = cr.get("check_cmd") or cr["boundary_check"]
+        lines.append(f"- {cr['criterion_id']} ({cr['kind']}){sup}: {cr['description']} | Check: {chk}")
     lines.append("Boundary Trace:")
     lines.extend(_format_boundary_table(ctr["boundary_rows"]))
     lines.append("Matched Accepted Limitations (do not invent workarounds outside scope):")
@@ -153,8 +161,8 @@ def render_builder_prompt(
             "## 3. Steps",
             "1. Implement strictly within the frozen criteria and boundary rows.",
             f"2. Run verification (`{verify_line}`).",
-            f"3. Submit: `docket submit --run-id {run_id} --milestone {code} --capture-git --run-verify --summary \"...\"`",
-            f"4. If blocked: re-run `docket submit ... --blocked --summary \"...\"`; if a finding matches an accepted limitation: `docket dispute ...`.",
+            f"3. Submit: `{cmd_root} submit --run-id {run_id} --milestone {code} --capture-git --run-verify --summary \"...\"`",
+            f"4. If blocked: `{cmd_root} submit --run-id {run_id} --milestone {code} --blocked --summary \"...\"`; if matching limitation: `{cmd_root} dispute --run-id {run_id} --milestone {code} --finding F# --limitation L#`.",
             "",
             "## 4. Pointers",
             f"- rev={ms['revision']} | contract_sha={ctr['contract_sha256'][:16]} | baseline={ms.get('baseline_tree') or 'pending'}",
@@ -171,6 +179,7 @@ def render_reviewer_prompt(
     model_id: str | None = None,
     config_dir: Path | str | None = None,
     state_dir: Path | str | None = None,
+    cli_prefix: str = "docket",
 ) -> str:
     """Render a compact (~1.5-2 KB) role-clean Reviewer prompt leading with limitations & buckets."""
     run, ms = _find_run_and_milestone(engine, run_id, milestone_ref)
@@ -179,6 +188,7 @@ def render_reviewer_prompt(
     rounds = ms.get("rounds") or []
     latest = rounds[-1] if rounds else None
     effective_model = model_id or ms.get("reviewer_model")
+    cmd_root = (cli_prefix or "docket").strip()
 
     lines: list[str] = [
         f"# Review: {code} - {ms['title']}",
@@ -204,14 +214,22 @@ def render_reviewer_prompt(
     )
     for cr in ctr["criteria"]:
         sup = f" [supersedes {cr['supersedes_limitation_id']}]" if cr.get("supersedes_limitation_id") else ""
-        lines.append(f"- {cr['criterion_id']} ({cr['kind']}){sup}: {cr['description']} | {cr['boundary_check']}")
+        chk = cr.get("check_cmd") or cr["boundary_check"]
+        lines.append(f"- {cr['criterion_id']} ({cr['kind']}){sup}: {cr['description']} | {chk}")
     lines.extend(_format_boundary_table(ctr["boundary_rows"]))
+    ev_sha_arg = ""
     if latest:
-        paths = ", ".join(latest.get("changed_paths") or []) or "(none recorded)"
+        raw_paths = list(latest.get("changed_paths") or [])
+        if len(raw_paths) > 25:
+            paths = ", ".join(raw_paths[:25]) + f", (+ {len(raw_paths) - 25} more via diff)"
+        else:
+            paths = ", ".join(raw_paths) or "(none recorded)"
+        ev_sha_arg = f" --evidence-sha256 {latest['evidence_sha256']} --expected-revision {ms['revision']}"
         lines.extend(
             [
                 f"Evidence SHA: `{latest['evidence_sha256']}` | verify={latest['verify_status']} | changed: {paths}",
-                f"Inspect: `docket diff --run-id {run_id} --milestone {code}` | `docket checkout --run-id {run_id} --milestone {code}`",
+                f"Inspect: `{cmd_root} diff --run-id {run_id} --milestone {code}` | `{cmd_root} evidence --run-id {run_id} --milestone {code}` | `{cmd_root} checkout --run-id {run_id} --milestone {code}`",
+                f"Baseline Probe: `{cmd_root} probe-baseline --run-id {run_id} --milestone {code} --cmd \"...\"`",
             ]
         )
 
@@ -220,7 +238,8 @@ def render_reviewer_prompt(
             "",
             "## 3. Independent Check",
             "Verify evidence and run 1 fresh probe on the highest-risk unproven assumption; record it in `--probe-note`.",
-            f"Command: `docket decide --run-id {run_id} --milestone {code} --verdict approve|changes_requested|holding_for_user --probe-note \"...\" --summary \"...\"`",
+            f"Command: `{cmd_root} decide --run-id {run_id} --milestone {code} --verdict approve|changes_requested|holding_for_user --probe-note \"...\" --summary \"...\"{ev_sha_arg}`",
+            "Optional findings item: `[{\"code\":\"F1\",\"bucket\":\"in_scope_defect\",\"criterion_id\":\"A1\",\"title\":\"...\",\"observation\":\"...\",\"paths\":[\"...\"],\"baseline_reproduced\":false}]`",
         ]
     )
 
@@ -238,17 +257,23 @@ def render_critique_prompt(
     engine: DocketEngine,
     run_id: str,
     milestone_ref: str,
+    *,
+    cli_prefix: str = "docket",
 ) -> str:
     """Render a 1-turn pre-code critique prompt listing triggered boundary rows and limitations."""
     _, ms = _find_run_and_milestone(engine, run_id, milestone_ref)
     ctr = _active_contract(ms)
     code = ms["code"]
+    cmd_root = (cli_prefix or "docket").strip()
     lines = [
         f"# Pre-Code Critique: {code} - {ms['title']}",
         f"Run `{run_id}` | Contract v{ctr['version']} | Triggers: {len(ctr['critique_triggers'])}",
         "",
-        "## Triggered Boundary Conditions",
+        "## Criteria",
     ]
+    for cr in ctr["criteria"]:
+        lines.append(f"- {cr['criterion_id']} ({cr['kind']}): {cr['description']} | {cr['boundary_check']}")
+    lines.extend(["", "## Triggered Boundary Conditions"])
     for tr in ctr.get("critique_triggers") or []:
         lines.append(f"- Row {tr['row']} `{tr['key']}` ({tr['reason']})")
     lines.extend(["", "## Boundary Trace", *_format_boundary_table(ctr["boundary_rows"])])
@@ -257,7 +282,7 @@ def render_critique_prompt(
         [
             "",
             "## Output",
-            "List missing writers/races, key oracle probes, and open questions before coding starts via `docket plan critique`.",
+            f"Record missing writers/races, key oracle probes, and open questions via `{cmd_root} plan critique --run-id {run_id} --milestone {code} --notes \"...\"`.",
         ]
     )
     return "\n".join(lines).strip() + "\n"

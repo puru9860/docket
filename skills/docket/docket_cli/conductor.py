@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import time
 from typing import Any
 
 from .collab import CollabEngine
-from .common import normalize_herdr_name, sha256_bytes, utc_now
+from .common import new_id, normalize_herdr_name, sha256_bytes, utc_now
 from .engine import DocketEngine
 from .errors import DocketError
 from .herdr import HerdrClient, HerdrError, build_launch_args, deliver_to_session
@@ -27,7 +29,21 @@ def _agent_status_str(agent_info: dict[str, Any]) -> str:
 
 
 def _session_is_idle(agent_info: dict[str, Any]) -> bool:
-    return _agent_status_str(agent_info) == "idle"
+    return _agent_status_str(agent_info) in {"idle", "done"}
+
+
+def _parse_iso_ts(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        return datetime.strptime(str(val), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _session_herdr_name(ses: sqlite3.Row) -> str:
+    raw_h = str(ses["herdr_name"] or "").strip() if "herdr_name" in ses.keys() else ""
+    return raw_h or normalize_herdr_name(str(ses["agent_name"]))
 
 
 def _session_is_busy(agent_info: dict[str, Any]) -> bool:
@@ -49,11 +65,15 @@ class Conductor:
         *,
         config_dir: Path | str | None = None,
         state_dir: Path | str | None = None,
+        nudge_backoff_s: float = 60.0,
+        max_nudge_attempts: int = 3,
     ) -> None:
         self.store = store
         self.herdr = herdr
         self.config_dir = Path(config_dir).resolve() if config_dir is not None else None
         self.state_dir = Path(state_dir).resolve() if state_dir is not None else None
+        self.nudge_backoff_s = max(0.0, float(nudge_backoff_s))
+        self.max_nudge_attempts = max(1, int(max_nudge_attempts))
 
     def _find_or_create_anchor_pane(self) -> str:
         label = "docket-" + sha256_bytes(str(self.store.project_root).encode("utf-8"))[:10]
@@ -71,23 +91,55 @@ class Conductor:
             return str(root_pane["pane_id"])
         raise HerdrError("HERDR_NO_ANCHOR_PANE", "Could not obtain anchor pane from herdr tab create.")
 
+    def _resolve_session_cwd(self, ses: sqlite3.Row) -> Path:
+        if ses["workflow_kind"] == "run":
+            with self.store.read_tx() as conn:
+                r = conn.execute(
+                    "SELECT repo_root FROM runs WHERE run_id = ?", (ses["workflow_id"],)
+                ).fetchone()
+            if r is not None and r["repo_root"]:
+                candidate = Path(str(r["repo_root"])).resolve()
+                if candidate.is_dir():
+                    return candidate
+        return self.store.project_root
+
     def ensure_session_pane(self, ses: sqlite3.Row) -> dict[str, Any]:
         """Split/reuse a visible Herdr pane, start interactive agent, and register hook routing."""
         session_id = str(ses["session_id"])
+        generation = int(ses["generation"])
         agent_name = str(ses["agent_name"])
-        herdr_name = normalize_herdr_name(agent_name)
+        herdr_name = _session_herdr_name(ses)
         harness = str(ses["harness"] or "").strip()
         model = str(ses["model"] or "").strip() or None
         if not harness:
             raise HerdrError("HARNESS_MISSING", f"Session {session_id!r} has no harness configured.")
 
+        target_cwd = self._resolve_session_cwd(ses)
         pane_id = str(ses["pane_id"] or "").strip()
+        existing_info: dict[str, Any] = {}
+        if pane_id:
+            for probe in (herdr_name, pane_id):
+                try:
+                    info = self.herdr.get_agent(probe)
+                except HerdrError:
+                    continue
+                if info:
+                    info_pane = _agent_field(info, "pane_id")
+                    if not info_pane or info_pane == pane_id:
+                        existing_info = info
+                        break
+
         if not pane_id:
             anchor_pane = self._find_or_create_anchor_pane()
+            bin_dir = str(_DOCKET_BIN.parent)
+            cur_path = os.environ.get("PATH", "")
+            pane_path = f"{bin_dir}:{cur_path}" if bin_dir not in cur_path.split(":") else cur_path
             pane_env = {
                 "DOCKET_PROJECT": str(self.store.project_root),
                 "DOCKET_SESSION_ID": session_id,
                 "DOCKET_ROLE": str(ses["role"]),
+                "DOCKET_CALLER": str(ses["role"]),
+                "PATH": pane_path,
             }
             if self.state_dir is not None:
                 pane_env["DOCKET_STATE_DIR"] = str(self.state_dir)
@@ -102,7 +154,7 @@ class Conductor:
 
             split_res = self.herdr.split_pane(
                 anchor_pane,
-                cwd=self.store.project_root,
+                cwd=target_cwd,
                 env=pane_env,
             )
             pane_obj = split_res.get("pane") if isinstance(split_res, dict) else None
@@ -112,23 +164,32 @@ class Conductor:
             # Persist pane_id immediately so retries never split duplicate panes.
             with self.store.write_tx() as conn:
                 conn.execute(
-                    "UPDATE sessions SET pane_id = ?, updated_at = ? WHERE session_id = ?",
-                    (pane_id, utc_now(), session_id),
+                    """
+                    UPDATE sessions SET pane_id = ?, updated_at = ?
+                    WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                    """,
+                    (pane_id, utc_now(), session_id, generation),
                 )
 
-        existing_info: dict[str, Any] = {}
-        try:
-            existing_info = self.herdr.get_agent(herdr_name)
-        except HerdrError:
-            existing_info = {}
+        if not existing_info:
+            try:
+                cand_info = self.herdr.get_agent(herdr_name)
+                cand_pane = _agent_field(cand_info, "pane_id")
+                if cand_info and (not cand_pane or cand_pane == pane_id):
+                    existing_info = cand_info
+            except HerdrError:
+                existing_info = {}
 
         if existing_info:
             cur_status = _agent_status_str(existing_info)
             if cur_status == "blocked":
                 with self.store.write_tx() as conn:
                     conn.execute(
-                        "UPDATE sessions SET status = 'idle', updated_at = ? WHERE session_id = ?",
-                        (utc_now(), session_id),
+                        """
+                        UPDATE sessions SET status = 'idle', updated_at = ?
+                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                        """,
+                        (utc_now(), session_id, generation),
                     )
                 return {
                     "session_id": session_id,
@@ -148,8 +209,11 @@ class Conductor:
                     raise
                 with self.store.write_tx() as conn:
                     conn.execute(
-                        "UPDATE sessions SET status = 'idle', updated_at = ? WHERE session_id = ?",
-                        (utc_now(), session_id),
+                        """
+                        UPDATE sessions SET status = 'idle', updated_at = ?
+                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                        """,
+                        (utc_now(), session_id, generation),
                     )
                 return {
                     "session_id": session_id,
@@ -183,14 +247,28 @@ class Conductor:
 
         now = utc_now()
         with self.store.write_tx() as conn:
+            ses_cur = conn.execute(
+                "SELECT status, generation FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if ses_cur is None or ses_cur["status"] in {"retired", "closed"} or int(ses_cur["generation"]) != generation:
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": pane_id,
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "error": "session retired or closed during launch",
+                }
             conn.execute(
                 """
                 UPDATE sessions
-                SET pane_id = ?, harness_session_ref = COALESCE(?, harness_session_ref),
+                SET pane_id = ?, herdr_name = COALESCE(herdr_name, ?),
+                    harness_session_ref = COALESCE(?, harness_session_ref),
                     status = 'active', updated_at = ?
-                WHERE session_id = ?
+                WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
                 """,
-                (pane_id, harness_ref, now, session_id),
+                (pane_id, herdr_name, harness_ref, now, session_id, generation),
             )
 
         register_session_hook(
@@ -202,6 +280,7 @@ class Conductor:
         return {
             "session_id": session_id,
             "agent_name": agent_name,
+            "herdr_name": herdr_name,
             "pane_id": pane_id,
             "harness": harness,
             "model": model,
@@ -209,12 +288,58 @@ class Conductor:
             "ready": True,
         }
 
+    def _event_is_actionable(
+        self, conn: sqlite3.Connection, ev: dict[str, Any], ses: sqlite3.Row
+    ) -> bool:
+        kind = str(ev["workflow_kind"])
+        wid = str(ev["workflow_id"])
+        ev_type = str(ev["event_type"])
+        if kind == "run":
+            r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (wid,)).fetchone()
+            if r is None or r["status"] != "active":
+                return False
+            if ev.get("milestone_id"):
+                m = conn.execute(
+                    "SELECT status FROM milestones WHERE milestone_id = ?",
+                    (ev["milestone_id"],),
+                ).fetchone()
+                if m is None or m["status"] in {"approved", "cancelled"}:
+                    return False
+                m_st = str(m["status"])
+                if ev_type in {"contract.frozen", "contract.amended", "milestone.handed_off"} and m_st not in {"building", "changes_requested"}:
+                    return False
+                if ev_type == "round.changes_requested" and m_st != "changes_requested":
+                    return False
+                if ev_type == "round.submitted" and m_st != "submitted":
+                    return False
+                if ev_type in {"contract.critique_required", "contract.critique_overridden"} and m_st != "critique":
+                    return False
+            return True
+        if kind == "discuss":
+            c = conn.execute(
+                "SELECT status, floor_holder FROM conversations WHERE conversation_id = ?", (wid,)
+            ).fetchone()
+            if c is None or c["status"] != "open":
+                return False
+            if ev_type in {"discuss.created", "discuss.message_posted"} and c["floor_holder"] != ses["agent_name"]:
+                return False
+            return True
+        if kind == "spawn":
+            sp = conn.execute(
+                "SELECT status FROM spawns WHERE session_id = ?", (ses["session_id"],)
+            ).fetchone()
+            if sp is not None:
+                return sp["status"] == "running"
+            return True
+        return False
+
     def _matching_sessions(
         self, conn: sqlite3.Connection, ev: dict[str, Any], *, include_unlaunched: bool
     ) -> list[sqlite3.Row]:
         kind = ev["workflow_kind"]
         wid = ev["workflow_id"]
         target = ev.get("target_role")
+        payload_obj = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         pane_filter = (
             ""
             if include_unlaunched
@@ -222,17 +347,36 @@ class Conductor:
         )
 
         if kind == "spawn":
+            if target == "planner":
+                pane_filter_plain = "" if include_unlaunched else "AND pane_id IS NOT NULL AND pane_id != ''"
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE workflow_kind = 'run' AND role = 'planner'
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    ORDER BY created_at DESC LIMIT 1
+                    """
+                ).fetchall()
+                return list(rows)
+            extra_clause = ""
+            params: list[Any] = [wid]
+            if payload_obj.get("spawn_id"):
+                extra_clause = "AND sp.spawn_id = ?"
+                params.append(str(payload_obj["spawn_id"]))
             rows = conn.execute(
                 f"""
                 SELECT s.*
                 FROM sessions s
                 JOIN spawns sp ON sp.session_id = s.session_id
                 WHERE sp.batch_id = ?
+                  AND sp.status = 'running'
                   AND s.status IN ('pending', 'active', 'idle')
+                  {extra_clause}
                   {pane_filter}
-                ORDER BY s.created_at
+                ORDER BY sp.seq, s.created_at
                 """,
-                (wid,),
+                params,
             ).fetchall()
         else:
             pane_filter_plain = (
@@ -240,27 +384,62 @@ class Conductor:
                 if include_unlaunched
                 else "AND pane_id IS NOT NULL AND pane_id != ''"
             )
-            rows = conn.execute(
-                f"""
-                SELECT * FROM sessions
-                WHERE workflow_kind = ? AND workflow_id = ?
-                  AND status IN ('pending', 'active', 'idle')
-                  {pane_filter_plain}
-                ORDER BY generation DESC
-                """,
-                (kind, wid),
-            ).fetchall()
+            explicit_sid = payload_obj.get("session_id")
+            if kind == "run" and explicit_sid:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE session_id = ?
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    """,
+                    (str(explicit_sid),),
+                ).fetchall()
+            elif kind == "run" and ev.get("milestone_id"):
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE workflow_kind = 'run' AND workflow_id = ?
+                      AND (milestone_id = ? OR role = 'planner')
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    ORDER BY generation DESC
+                    """,
+                    (wid, str(ev["milestone_id"])),
+                ).fetchall()
+            elif kind == "run":
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE workflow_kind = 'run' AND workflow_id = ?
+                      AND milestone_id IS NULL
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    ORDER BY generation DESC
+                    """,
+                    (wid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE workflow_kind = ? AND workflow_id = ?
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    ORDER BY generation DESC
+                    """,
+                    (kind, wid),
+                ).fetchall()
 
-        if not target:
-            return list(rows)
-        return [
-            r for r in rows if r["role"] == target or r["agent_name"] == target
-        ]
+        candidates = list(rows)
+        if target:
+            candidates = [r for r in candidates if r["role"] == target or r["agent_name"] == target]
+        return [r for r in candidates if self._event_is_actionable(conn, ev, r)]
 
     def _build_event_prompt(self, ev: dict[str, Any], ses: sqlite3.Row) -> str:
         """Render a complete, role-clean, actionable prompt for the target session."""
         proj = str(self.store.project_root)
-        docket_cmd = f"python3 {_DOCKET_BIN} --project {proj}"
+        docket_cmd = f"python3 {shlex.quote(str(_DOCKET_BIN))} --project {shlex.quote(proj)}"
         kind = str(ev["workflow_kind"])
         wid = str(ev["workflow_id"])
         ev_type = str(ev["event_type"])
@@ -273,12 +452,19 @@ class Conductor:
                     ).fetchone()
                 if sp is not None:
                     brief = self.store.get_blob_text(str(sp["brief_blob_sha256"]))
+                    out_line = (
+                        f"Expected output path: `{sp['output_path']}`\n"
+                        if sp["output_path"]
+                        else ""
+                    )
                     return (
                         f"# Docket Spawn Task: {sp['spawn_id']} ({sp['worker_name']})\n"
-                        f"Write policy: `{sp['write_policy']}`\n\n"
+                        f"Write policy: `{sp['write_policy']}`\n"
+                        f"{out_line}\n"
                         f"{brief.strip()}\n\n"
                         "When finished, report your result via:\n"
-                        f"`{docket_cmd} --caller spawn_worker spawn complete --spawn {sp['spawn_id']} --summary \"...\" --result \"...\"`"
+                        f"`{docket_cmd} --caller spawn_worker spawn complete "
+                        f"--spawn {shlex.quote(str(sp['spawn_id']))} --summary \"...\" --result \"...\"`"
                     )
 
             if kind == "discuss":
@@ -294,35 +480,128 @@ class Conductor:
                     + (f"\nBrief:\n{disc['brief']}\n" if disc.get("brief") else "")
                     + (f"\nRecent messages:\n{recent}\n" if recent else "")
                     + "\nReply on your turn via:\n"
-                    f"`{docket_cmd} --caller participant discuss post --conversation {wid} --sender {ses['agent_name']} --kind proposal --body \"...\"`"
+                    + f"`{docket_cmd} --caller participant discuss post --conversation {shlex.quote(wid)} "
+                    + f"--sender {shlex.quote(str(ses['agent_name']))} --kind proposal --body \"...\"`"
                 )
 
             if kind == "run" and ev.get("milestone_id"):
                 eng = DocketEngine(self.store)
                 ms_id = str(ev["milestone_id"])
-                cli_line = f"CLI: `{docket_cmd} --caller {ses['role']}`\n\n"
+                role = str(ses["role"])
+                cli_prefix = f"{docket_cmd} --caller {shlex.quote(role)}"
+                model_id = str(ses["model"] or "") or None
+                use_delta = int(ses["generation"] or 1) == 1
                 if ev_type == "contract.frozen":
-                    return cli_line + render_builder_prompt(
-                        eng, wid, ms_id, delta=False, config_dir=self.config_dir, state_dir=self.state_dir
+                    return render_builder_prompt(
+                        eng,
+                        wid,
+                        ms_id,
+                        delta=False,
+                        model_id=model_id,
+                        config_dir=self.config_dir,
+                        state_dir=self.state_dir,
+                        cli_prefix=cli_prefix,
                     )
-                if ev_type == "round.changes_requested":
-                    return cli_line + render_builder_prompt(
-                        eng, wid, ms_id, delta=True, config_dir=self.config_dir, state_dir=self.state_dir
+                if ev_type in {"round.changes_requested", "contract.amended"}:
+                    return render_builder_prompt(
+                        eng,
+                        wid,
+                        ms_id,
+                        delta=use_delta,
+                        model_id=model_id,
+                        config_dir=self.config_dir,
+                        state_dir=self.state_dir,
+                        cli_prefix=cli_prefix,
                     )
+                if ev_type == "question.answered":
+                    if role == "reviewer":
+                        return render_reviewer_prompt(
+                            eng,
+                            wid,
+                            ms_id,
+                            model_id=model_id,
+                            config_dir=self.config_dir,
+                            state_dir=self.state_dir,
+                            cli_prefix=cli_prefix,
+                        )
+                    return render_builder_prompt(
+                        eng,
+                        wid,
+                        ms_id,
+                        delta=use_delta,
+                        model_id=model_id,
+                        config_dir=self.config_dir,
+                        state_dir=self.state_dir,
+                        cli_prefix=cli_prefix,
+                    )
+                if ev_type == "milestone.handed_off":
+                    if role == "reviewer":
+                        return render_reviewer_prompt(
+                            eng,
+                            wid,
+                            ms_id,
+                            model_id=model_id,
+                            config_dir=self.config_dir,
+                            state_dir=self.state_dir,
+                            cli_prefix=cli_prefix,
+                        )
+                    if role == "builder":
+                        return render_builder_prompt(
+                            eng,
+                            wid,
+                            ms_id,
+                            delta=False,
+                            model_id=model_id,
+                            config_dir=self.config_dir,
+                            state_dir=self.state_dir,
+                            cli_prefix=cli_prefix,
+                        )
                 if ev_type == "round.submitted":
-                    return cli_line + render_reviewer_prompt(
-                        eng, wid, ms_id, config_dir=self.config_dir, state_dir=self.state_dir
+                    return render_reviewer_prompt(
+                        eng,
+                        wid,
+                        ms_id,
+                        model_id=model_id,
+                        config_dir=self.config_dir,
+                        state_dir=self.state_dir,
+                        cli_prefix=cli_prefix,
                     )
                 if ev_type in {"contract.critique_required", "contract.critique_overridden"}:
-                    return cli_line + render_critique_prompt(eng, wid, ms_id)
+                    return render_critique_prompt(eng, wid, ms_id, cli_prefix=cli_prefix)
         except DocketError:
             pass
 
         return (
-            f"[docket {kind} {ev_type}] "
+            f"# Docket Event: {kind} {ev_type}\n"
             f"id={wid} event={ev['event_id']} "
             f"payload={json.dumps(ev['payload'], sort_keys=True)}"
         )
+
+    def _record_pending_delivery(
+        self, ev: dict[str, Any], ses: sqlite3.Row, error_text: str
+    ) -> None:
+        payload_text = self._build_event_prompt(ev, ses)
+        payload_sha = self.store.put_blob(payload_text)
+        now = utc_now()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO deliveries (
+                    delivery_id, event_id, session_id, generation, payload_blob_sha256,
+                    method, status, attempt, error_text, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'herdr_prompt', 'pending', 1, ?, ?, ?)
+                """,
+                (
+                    new_id("dlv"),
+                    int(ev["event_id"]),
+                    str(ses["session_id"]),
+                    int(ses["generation"]),
+                    payload_sha,
+                    error_text,
+                    now,
+                    now,
+                ),
+            )
 
     def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
         """Auto-launch missing panes (when configured), deliver events, and nudge idle panes."""
@@ -341,6 +620,7 @@ class Conductor:
                 continue
             for ses in targets:
                 ses_id = str(ses["session_id"])
+                ses_gen = int(ses["generation"])
                 has_pane = bool(str(ses["pane_id"] or "").strip())
                 needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
                     str(ses["harness"] or "").strip()
@@ -348,6 +628,9 @@ class Conductor:
                 if needs_launch and auto_launch:
                     launch_res = self.ensure_session_pane(ses)
                     if not launch_res.get("ready", True):
+                        self._record_pending_delivery(
+                            ev, ses, str(launch_res.get("error") or "agent not ready")
+                        )
                         blocked_out.append(launch_res)
                         continue
                     if not has_pane:
@@ -357,8 +640,13 @@ class Conductor:
 
                 with self.store.read_tx() as conn:
                     already = conn.execute(
-                        "SELECT 1 FROM deliveries WHERE event_id = ? AND session_id = ? LIMIT 1",
-                        (int(ev["event_id"]), ses_id),
+                        """
+                        SELECT 1 FROM deliveries
+                        WHERE event_id = ? AND session_id = ? AND generation = ?
+                          AND status IN ('sent', 'started', 'picked_up')
+                        LIMIT 1
+                        """,
+                        (int(ev["event_id"]), ses_id, ses_gen),
                     ).fetchone()
                 if already is not None:
                     continue
@@ -373,29 +661,56 @@ class Conductor:
                 deliveries_out.append(dlv)
                 freshly_delivered_ids.add(dlv["delivery_id"])
 
-        # Idle fallback check: nudge deliveries stuck unpicked on idle panes (e.g. early hook exit).
+        if cursor > int(after_event_id):
+            prev = int(self.store.get_meta("conductor_cursor", "0") or "0")
+            if cursor > prev:
+                self.store.set_meta("conductor_cursor", str(cursor))
+
+        # Idle fallback check: nudge deliveries stuck unpicked on idle panes with backoff & cap.
         with self.store.read_tx() as conn:
             stale_rows = conn.execute(
                 """
-                SELECT d.delivery_id, d.payload_blob_sha256, d.attempt, d.session_id,
-                       s.agent_name
+                SELECT d.delivery_id, d.event_id, d.payload_blob_sha256, d.attempt,
+                       d.last_nudge_at, d.updated_at, d.session_id,
+                       e.workflow_kind, e.workflow_id, e.milestone_id, e.event_type,
+                       e.target_role, e.payload_json,
+                       s.agent_name, s.herdr_name, s.role, s.generation, s.status AS ses_status
                 FROM deliveries d
+                JOIN events e ON e.event_id = d.event_id
                 JOIN sessions s ON s.session_id = d.session_id
-                WHERE d.status IN ('sent', 'pending')
+                WHERE d.status IN ('sent', 'pending', 'failed')
                   AND d.generation = s.generation
+                  AND d.attempt < ?
                   AND s.status IN ('pending', 'active', 'idle')
                   AND s.pane_id IS NOT NULL AND s.pane_id != ''
                 ORDER BY d.created_at
-                """
+                """,
+                (self.max_nudge_attempts,),
             ).fetchall()
 
         nudges_out: list[dict[str, Any]] = []
+        now_ts = time.time()
         for row in stale_rows:
             dlv_id = str(row["delivery_id"])
             if dlv_id in freshly_delivered_ids:
                 continue
+            last_ref = _parse_iso_ts(row["last_nudge_at"]) or _parse_iso_ts(row["updated_at"])
+            if self.nudge_backoff_s > 0 and last_ref is not None and (now_ts - last_ref) < self.nudge_backoff_s:
+                continue
+            ev_obj = {
+                "event_id": int(row["event_id"]),
+                "workflow_kind": row["workflow_kind"],
+                "workflow_id": row["workflow_id"],
+                "milestone_id": row["milestone_id"],
+                "event_type": row["event_type"],
+                "target_role": row["target_role"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            with self.store.read_tx() as conn:
+                if not self._event_is_actionable(conn, ev_obj, row):
+                    continue
             agent_name = str(row["agent_name"])
-            herdr_name = normalize_herdr_name(agent_name)
+            herdr_name = _session_herdr_name(row)
             try:
                 info = self.herdr.get_agent(herdr_name)
             except HerdrError:
@@ -405,7 +720,7 @@ class Conductor:
 
             payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
             try:
-                self.herdr.prompt_agent(herdr_name, payload_text)
+                self.herdr.prompt_agent(herdr_name, payload_text, wait_working=True, timeout_ms=2000)
                 after_info = self.herdr.get_agent(herdr_name)
                 confirmed = _session_is_busy(after_info)
                 new_status = "started" if confirmed else "sent"
@@ -416,15 +731,16 @@ class Conductor:
                 err = f"[{exc.code}] {exc.message}"
 
             new_attempt = int(row["attempt"]) + 1
+            now_iso = utc_now()
             with self.store.write_tx() as conn:
                 conn.execute(
                     """
                     UPDATE deliveries
                     SET attempt = ?, status = ?, error_text = ?, method = 'herdr_fallback',
-                        updated_at = ?
-                    WHERE delivery_id = ?
+                        last_nudge_at = ?, updated_at = ?
+                    WHERE delivery_id = ? AND status != 'picked_up'
                     """,
-                    (new_attempt, new_status, err, utc_now(), dlv_id),
+                    (new_attempt, new_status, err, now_iso, now_iso, dlv_id),
                 )
             nudges_out.append(
                 {
@@ -456,19 +772,22 @@ class Conductor:
     ) -> dict[str, Any]:
         cursor = int(after_event_id)
         deadline = (time.monotonic() + timeout) if timeout is not None else None
+        unbounded = int(max_steps) <= 0
         all_launched: list[dict[str, Any]] = []
+        all_blocked: list[dict[str, Any]] = []
         all_deliveries: list[dict[str, Any]] = []
         all_nudges: list[dict[str, Any]] = []
         steps = 0
 
-        while steps < max(1, int(max_steps)):
+        while unbounded or steps < int(max_steps):
             res = self.step(after_event_id=cursor, auto_launch=auto_launch)
             steps += 1
             cursor = int(res["cursor"])
             all_launched.extend(res["launched"])
+            all_blocked.extend(res["blocked"])
             all_deliveries.extend(res["deliveries"])
             all_nudges.extend(res["fallback_nudges"])
-            if steps >= max_steps:
+            if not unbounded and steps >= int(max_steps):
                 break
             if deadline is not None and time.monotonic() >= deadline:
                 break
@@ -478,6 +797,7 @@ class Conductor:
             "steps": steps,
             "cursor": cursor,
             "launched": all_launched,
+            "blocked": all_blocked,
             "deliveries": all_deliveries,
             "fallback_nudges": all_nudges,
         }

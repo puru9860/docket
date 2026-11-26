@@ -33,13 +33,13 @@ docket run finish --run-id <run_id> --json
 
 # 2. Run a peer discussion (standalone or add --run-id / --milestone / --phase)
 docket discuss create --project . --topic "Design fork" --mode pair --participants-json @peers.json --json
-docket discuss post --conversation D01 --sender opus --kind proposal --body "..." --caller participant --json
-docket discuss conclude --conversation D01 --summary "..." --json
+docket discuss post --conversation <conversation_id> --sender opus --kind proposal --body "..." --caller participant --json
+docket discuss conclude --conversation <conversation_id> --summary "..." --json
 
 # 3. Launch parallel subagents (standalone or add --run-id / --milestone / --phase)
 docket spawn create --project . --workers-json @workers.json --wake all --max-parallel 4 --json
-docket spawn complete --spawn S01 --summary "..." --caller spawn_worker --json
-docket spawn show --batch SB01 --json
+docket spawn complete --spawn <spawn_id> --summary "..." --caller spawn_worker --json
+docket spawn show --batch <batch_id> --json
 ```
 
 ## Inspection, Catalog, & Usage
@@ -48,7 +48,9 @@ docket spawn show --batch SB01 --json
 docket status --project . --json
 docket prompt --run-id <run_id> --milestone M01 --role builder
 docket diff --run-id <run_id> --milestone M01
+docket evidence --run-id <run_id> --milestone M01
 docket checkout --run-id <run_id> --milestone M01 --which candidate
+docket conduct --project . --timeout 300 --json
 docket catalog show --summary --json
 docket usage --run-id <run_id> --record --json
 docket help planner
