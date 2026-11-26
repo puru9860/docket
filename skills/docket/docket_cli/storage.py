@@ -394,7 +394,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, se
 CREATE INDEX IF NOT EXISTS idx_spawns_batch_status ON spawns(batch_id, status);
 CREATE INDEX IF NOT EXISTS idx_sessions_workflow_status ON sessions(workflow_kind, workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_deliveries_session_status ON deliveries(session_id, status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_esg ON deliveries(event_id, session_id, generation);
 CREATE INDEX IF NOT EXISTS idx_events_workflow_cursor ON events(workflow_kind, workflow_id, event_id);
 """
 
@@ -408,6 +407,7 @@ class DocketStore:
         self.db_path = self.data_root / "state.db"
         self.blobs_dir = self.data_root / "blobs"
         self.git_objects_dir = self.data_root / "git-objects"
+        self._schema_checked = False
 
     def _ensure_dirs(self) -> None:
         docket_parent = self.project_root / ".docket"
@@ -417,22 +417,38 @@ class DocketStore:
         ensure_private_dir(self.git_objects_dir)
 
     def _connect(self, *, set_wal: bool = False) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=1.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 1000")
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         if set_wal:
-            self._begin_with_retry(conn, "PRAGMA journal_mode = WAL")
+            wal_row = self._execute_locked(conn, "PRAGMA journal_mode = WAL").fetchone()
+            mode = str(wal_row[0]).strip().lower() if wal_row is not None else ""
+            if mode != "wal":
+                conn.close()
+                raise StorageError(
+                    "WAL_UNSUPPORTED",
+                    f"Expected SQLite WAL journal_mode, got {mode!r}.",
+                    details={"journal_mode": mode, "db_path": str(self.db_path)},
+                )
         conn.execute("PRAGMA synchronous = FULL")
         return conn
 
-    def _require_db(self) -> None:
-        if not self.db_path.exists():
-            raise StorageError(
-                "NOT_INITIALIZED",
-                f"Docket V2 store not initialized at {self.db_path}; run `docket init` first.",
-                details={"db_path": str(self.db_path)},
-            )
+    def _execute_locked(self, conn: sqlite3.Connection, statement: str) -> sqlite3.Cursor:
+        try:
+            return conn.execute(statement)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                raise StorageError(
+                    "DB_BUSY",
+                    f"SQLite store at {self.db_path} remained busy after lock wait: {exc}",
+                    details={"db_path": str(self.db_path)},
+                ) from exc
+            raise
+
+    def _begin_with_retry(self, conn: sqlite3.Connection, statement: str) -> None:
+        self._execute_locked(conn, statement)
 
     def _ensure_column(
         self, conn: sqlite3.Connection, table: str, column: str, ddl_type: str
@@ -443,6 +459,149 @@ class DocketStore:
         }
         if column not in cols:
             conn.execute(f'ALTER TABLE "{table}" ADD COLUMN {column} {ddl_type}')
+
+    def _migrate_schema_in_tx(
+        self, conn: sqlite3.Connection, *, authority_mode: str = "planner-proxy"
+    ) -> None:
+        expected_int = int(SCHEMA_VERSION)
+        meta_tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        if meta_tbl is not None:
+            row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    found_int = int(str(row["value"]).strip())
+                except ValueError as exc:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Unsupported schema_version {row['value']!r}; expected {expected_int!r}.",
+                        details={"found": row["value"], "expected": str(expected_int)},
+                    ) from exc
+                if found_int > expected_int:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Unsupported schema_version {row['value']!r}; expected <= {expected_int!r}.",
+                        details={"found": row["value"], "expected": str(expected_int)},
+                    )
+
+        self._ensure_column(conn, "criteria", "check_cmd", "TEXT")
+        self._ensure_column(conn, "questions", "round_id", "TEXT REFERENCES rounds(round_id)")
+        self._ensure_column(conn, "questions", "source_revision", "INTEGER")
+        self._ensure_column(conn, "sessions", "herdr_name", "TEXT")
+        self._ensure_column(conn, "sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(conn, "spawns", "seq", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(conn, "deliveries", "last_nudge_at", "TEXT")
+
+        conn.execute(
+            """
+            DELETE FROM deliveries
+            WHERE rowid NOT IN (
+                SELECT best_rowid FROM (
+                    SELECT rowid AS best_rowid,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY event_id, session_id, generation
+                               ORDER BY CASE status
+                                   WHEN 'picked_up' THEN 5
+                                   WHEN 'started' THEN 4
+                                   WHEN 'sent' THEN 3
+                                   WHEN 'pending' THEN 2
+                                   WHEN 'failed' THEN 1
+                                   ELSE 0
+                               END DESC, updated_at DESC, rowid DESC
+                           ) AS rn
+                    FROM deliveries
+                ) WHERE rn = 1
+            )
+            """
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_esg ON deliveries(event_id, session_id, generation)"
+        )
+
+        conn.execute(
+            """
+            INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(expected_int),),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('created_at', ?)",
+            (utc_now(),),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('authority_mode', ?)",
+            (authority_mode,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('conductor_cursor', '0')"
+        )
+
+    def _require_db(self) -> None:
+        if not self.db_path.exists():
+            raise StorageError(
+                "NOT_INITIALIZED",
+                f"Docket V2 store not initialized at {self.db_path}; run `docket init` first.",
+                details={"db_path": str(self.db_path)},
+            )
+        if self._schema_checked:
+            return
+        conn = self._connect()
+        try:
+            self._begin_with_retry(conn, "BEGIN DEFERRED")
+            try:
+                meta_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+                ).fetchone()
+                if meta_tbl is None:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Store at {self.db_path} is missing schema_meta; run `docket init`.",
+                    )
+                row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                raw_ver = str(row["value"]).strip() if row is not None else "0"
+                try:
+                    found_ver = int(raw_ver)
+                except ValueError as exc:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Unsupported schema_version {raw_ver!r}; expected {SCHEMA_VERSION}.",
+                    ) from exc
+                if found_ver > SCHEMA_VERSION:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Unsupported schema_version {raw_ver!r}; expected <= {SCHEMA_VERSION}.",
+                        details={"found": raw_ver, "expected": str(SCHEMA_VERSION)},
+                    )
+                idx_row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_deliveries_unique_esg'"
+                ).fetchone()
+                needs_migrate = found_ver < SCHEMA_VERSION or idx_row is None
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+        if needs_migrate:
+            mconn = self._connect(set_wal=True)
+            try:
+                self._begin_with_retry(mconn, "BEGIN IMMEDIATE")
+                try:
+                    self._migrate_schema_in_tx(mconn)
+                    mconn.execute("COMMIT")
+                except BaseException:
+                    if mconn.in_transaction:
+                        mconn.execute("ROLLBACK")
+                    raise
+            finally:
+                mconn.close()
+        self._schema_checked = True
 
     def init_db(self, *, authority_mode: str = "planner-proxy") -> dict[str, Any]:
         """Initialize private directories, SQLite WAL schema, and metadata atomically."""
@@ -456,7 +615,6 @@ class DocketStore:
         try:
             self._begin_with_retry(conn, "BEGIN IMMEDIATE")
             try:
-                expected = str(SCHEMA_VERSION)
                 meta_tbl = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
                 ).fetchone()
@@ -464,41 +622,27 @@ class DocketStore:
                     row = conn.execute(
                         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
                     ).fetchone()
-                    if row is not None and row["value"] != expected:
-                        raise StorageError(
-                            "SCHEMA_VERSION_MISMATCH",
-                            f"Unsupported schema_version {row['value']!r}; expected {expected!r}.",
-                            details={"found": row["value"], "expected": expected},
-                        )
+                    if row is not None:
+                        try:
+                            found_int = int(str(row["value"]).strip())
+                        except ValueError as exc:
+                            raise StorageError(
+                                "SCHEMA_VERSION_MISMATCH",
+                                f"Unsupported schema_version {row['value']!r}; expected {SCHEMA_VERSION}.",
+                            ) from exc
+                        if found_int > SCHEMA_VERSION:
+                            raise StorageError(
+                                "SCHEMA_VERSION_MISMATCH",
+                                f"Unsupported schema_version {row['value']!r}; expected <= {SCHEMA_VERSION}.",
+                                details={"found": row["value"], "expected": str(SCHEMA_VERSION)},
+                            )
 
                 for stmt in SCHEMA_SQL.split(";"):
                     clean_stmt = stmt.strip()
                     if clean_stmt:
                         conn.execute(clean_stmt)
 
-                self._ensure_column(conn, "criteria", "check_cmd", "TEXT")
-                self._ensure_column(conn, "questions", "round_id", "TEXT REFERENCES rounds(round_id)")
-                self._ensure_column(conn, "questions", "source_revision", "INTEGER")
-                self._ensure_column(conn, "sessions", "herdr_name", "TEXT")
-                self._ensure_column(conn, "sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0")
-                self._ensure_column(conn, "spawns", "seq", "INTEGER NOT NULL DEFAULT 0")
-                self._ensure_column(conn, "deliveries", "last_nudge_at", "TEXT")
-
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
-                    (expected,),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('created_at', ?)",
-                    (utc_now(),),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('authority_mode', ?)",
-                    (authority_mode,),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('conductor_cursor', '0')"
-                )
+                self._migrate_schema_in_tx(conn, authority_mode=authority_mode)
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -507,27 +651,9 @@ class DocketStore:
         finally:
             conn.close()
 
+        self._schema_checked = True
         os.chmod(self.db_path, 0o600)
         return self.db_info()
-
-    def _begin_with_retry(self, conn: sqlite3.Connection, statement: str) -> None:
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                conn.execute(statement)
-                return
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "locked" in msg or "busy" in msg:
-                    if time.monotonic() < deadline:
-                        time.sleep(random.uniform(0.004, 0.02))
-                        continue
-                    raise StorageError(
-                        "DB_BUSY",
-                        f"SQLite store at {self.db_path} remained busy after lock wait: {exc}",
-                        details={"db_path": str(self.db_path)},
-                    ) from exc
-                raise
 
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         with self.read_tx() as conn:
@@ -557,13 +683,24 @@ class DocketStore:
             self._begin_with_retry(conn, "BEGIN IMMEDIATE")
             try:
                 yield conn
+            except sqlite3.OperationalError as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg:
+                    raise StorageError(
+                        "DB_BUSY",
+                        f"SQLite store at {self.db_path} remained busy during write_tx: {exc}",
+                        details={"db_path": str(self.db_path)},
+                    ) from exc
+                raise
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
             else:
                 if conn.in_transaction:
-                    conn.execute("COMMIT")
+                    self._execute_locked(conn, "COMMIT")
         finally:
             conn.close()
 
@@ -737,6 +874,16 @@ class DocketStore:
                 (req_id, command, caller, payload_sha, canonical_json(result), utc_now()),
             )
             return result, False
+
+    def update_operation_result(
+        self, request_id: str, command: str, result: dict[str, Any]
+    ) -> None:
+        """Persist post-commit metadata (e.g. cleanup outcome) on a stored idempotent result."""
+        with self.write_tx() as conn:
+            conn.execute(
+                "UPDATE operations SET response_json = ? WHERE request_id = ? AND command = ?",
+                (canonical_json(result), request_id, command),
+            )
 
     def run_idempotent(
         self,

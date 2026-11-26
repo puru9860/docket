@@ -25,10 +25,20 @@ fi
 [ -n "$resolved" ] || exit 0
 
 ROOT="${resolved%%$'\t'*}"
-SESSION_ID="${resolved#*$'\t'}"
+rest="${resolved#*$'\t'}"
+SESSION_ID="${rest%%$'\t'*}"
+SKIP_SENT=""
+if [ "$rest" != "$SESSION_ID" ]; then
+  SKIP_SENT="${rest#*$'\t'}"
+fi
 [ -n "$ROOT" ] && [ -n "$SESSION_ID" ] || exit 0
 
-out="$(python3 "$DOCKET" watch --project "$ROOT" --session-id "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" 2>"$ERR")"
+EXTRA_ARGS=()
+if [ "$SKIP_SENT" = "1" ]; then
+  EXTRA_ARGS+=(--skip-sent)
+fi
+
+out="$(python3 "$DOCKET" watch --project "$ROOT" --session-id "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" "${EXTRA_ARGS[@]}" 2>"$ERR")"
 code=$?
 case "$code" in
   3)

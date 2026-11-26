@@ -145,10 +145,9 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
 
     clean_harness = (harness or "").strip().lower()
     by_model: dict[str, dict[str, int]] = {}
-    last_codex_totals: dict[str, dict[str, int]] = {}
+    prev_cum: dict[str, int] = {"inp": 0, "out": 0, "cr": 0, "reas": 0, "tot": 0}
     claude_by_id: dict[str, tuple[str, int, int, int, int]] = {}
     active_codex_model: str | None = None
-    last_seen_codex_cum_total: int | None = None
 
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -196,37 +195,69 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
             codex_model = str(
                 info.get("model") or payload.get("model") or obj.get("model") or active_codex_model or "codex"
             )
+            cum_total = 0
+            ti = to = tcr = treas = 0
             if tot is not None:
-                cum_total = int(
-                    tot.get("total_tokens", 0)
-                    or (int(tot.get("input_tokens", 0) or 0) + int(tot.get("output_tokens", 0) or 0))
-                )
-                if last_seen_codex_cum_total is not None and cum_total == last_seen_codex_cum_total:
+                ti = int(tot.get("input_tokens", 0) or 0)
+                to = int(tot.get("output_tokens", 0) or 0)
+                tcr = int(tot.get("cached_input_tokens", 0) or 0)
+                treas = int(tot.get("reasoning_output_tokens", 0) or 0)
+                cum_total = int(tot.get("total_tokens", 0) or (ti + to))
+                if cum_total > 0 and cum_total == prev_cum["tot"]:
                     continue
-                if cum_total > 0:
-                    last_seen_codex_cum_total = cum_total
-                prev_tot = last_codex_totals.get(codex_model) or {"inp": 0, "out": 0, "cr": 0, "reas": 0, "tot": 0}
-                if cum_total >= prev_tot["tot"]:
-                    last_codex_totals[codex_model] = {
-                        "inp": int(tot.get("input_tokens", 0) or 0),
-                        "out": int(tot.get("output_tokens", 0) or 0),
-                        "cr": int(tot.get("cached_input_tokens", 0) or 0),
-                        "reas": int(tot.get("reasoning_output_tokens", 0) or 0),
-                        "tot": cum_total,
-                    }
             if last_u is not None:
+                li = int(last_u.get("input_tokens", 0) or 0)
+                lo = int(last_u.get("output_tokens", 0) or 0)
+                lcr = int(last_u.get("cached_input_tokens", 0) or 0)
+                lreas = int(last_u.get("reasoning_output_tokens", 0) or 0)
                 # Codex cached_input_tokens & reasoning_output_tokens are subsets of input/output totals.
                 _add_model_usage(
                     by_model,
                     codex_model,
-                    inp=int(last_u.get("input_tokens", 0) or 0),
-                    out=int(last_u.get("output_tokens", 0) or 0),
-                    cache_read=int(last_u.get("cached_input_tokens", 0) or 0),
-                    reasoning=int(last_u.get("reasoning_output_tokens", 0) or 0),
+                    inp=li,
+                    out=lo,
+                    cache_read=lcr,
+                    reasoning=lreas,
                     total_includes_cache=False,
                 )
+                if tot is not None and cum_total >= prev_cum["tot"]:
+                    prev_cum = {
+                        "inp": max(prev_cum["inp"], ti),
+                        "out": max(prev_cum["out"], to),
+                        "cr": max(prev_cum["cr"], tcr),
+                        "reas": max(prev_cum["reas"], treas),
+                        "tot": cum_total,
+                    }
+                else:
+                    prev_cum["inp"] += li
+                    prev_cum["out"] += lo
+                    prev_cum["cr"] += lcr
+                    prev_cum["reas"] += lreas
+                    prev_cum["tot"] += li + lo
                 continue
             if tot is not None:
+                if cum_total > prev_cum["tot"]:
+                    di = max(0, ti - prev_cum["inp"])
+                    do = max(0, to - prev_cum["out"])
+                    dcr = max(0, tcr - prev_cum["cr"])
+                    dreas = max(0, treas - prev_cum["reas"])
+                    if di > 0 or do > 0:
+                        _add_model_usage(
+                            by_model,
+                            codex_model,
+                            inp=di,
+                            out=do,
+                            cache_read=dcr,
+                            reasoning=dreas,
+                            total_includes_cache=False,
+                        )
+                    prev_cum = {
+                        "inp": max(prev_cum["inp"], ti),
+                        "out": max(prev_cum["out"], to),
+                        "cr": max(prev_cum["cr"], tcr),
+                        "reas": max(prev_cum["reas"], treas),
+                        "tot": cum_total,
+                    }
                 continue
 
         if isinstance(obj.get("usage"), dict):
@@ -252,18 +283,6 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
             cache_write=cw_v,
             total_includes_cache=True,
         )
-
-    for model, cum in last_codex_totals.items():
-        if model not in by_model:
-            _add_model_usage(
-                by_model,
-                model,
-                inp=cum["inp"],
-                out=cum["out"],
-                cache_read=cum["cr"],
-                reasoning=cum["reas"],
-                total_includes_cache=False,
-            )
 
     totals = {
         "calls": sum(v["calls"] for v in by_model.values()),
@@ -538,7 +557,7 @@ def sync_skill(
     *,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Dry-run or atomically apply explicit rsync-equivalent copy excluding __pycache__ and *.pyc."""
+    """Dry-run or apply staged skill replacement excluding __pycache__ and *.pyc (drops target-only files)."""
     raw_target = Path(target_dir)
     if raw_target.is_symlink():
         raise ValidationError("INVALID_SYNC_TARGET", f"Sync target {raw_target} cannot be a symlink.")

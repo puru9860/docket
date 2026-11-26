@@ -54,6 +54,8 @@ def git_env() -> dict[str, str]:
         if k not in GIT_CALLER_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)
     }
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     return env
 
 
@@ -64,9 +66,10 @@ def _run_git(
     timeout: int = 120,
     text: bool = True,
     input_data: bytes | str | None = None,
+    extra_config: tuple[str, ...] | list[str] = (),
 ) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(
-        ["git", *GIT_FIXED_CONFIG, *args],
+        ["git", *GIT_FIXED_CONFIG, *extra_config, *args],
         cwd=str(cwd),
         env=env if env is not None else git_env(),
         input=input_data,
@@ -271,6 +274,65 @@ def _materialize_tree_closure(
         raise StorageError("GIT_CAPTURE_FAILED", f"self-contained object check failed: {err}")
 
 
+def _repo_filter_disable_args(repo_path: Path, env: dict[str, str]) -> list[str]:
+    """Disable any local filter.<name>.* clean/smudge/process/required config on capture or export."""
+    r = _run_git(
+        repo_path,
+        "config",
+        "--local",
+        "--name-only",
+        "--get-regexp",
+        r"^filter\.",
+        env=env,
+    )
+    if r.returncode != 0 or not r.stdout:
+        return []
+    args: list[str] = []
+    for raw_key in r.stdout.splitlines():
+        key = raw_key.strip()
+        if not key:
+            continue
+        lower = key.lower()
+        if lower.endswith(".required"):
+            args.extend(["-c", f"{key}=false"])
+        elif lower.endswith((".clean", ".smudge", ".process")):
+            args.extend(["-c", f"{key}="])
+    return args
+
+
+def resolve_and_materialize_tree(
+    store: DocketStore,
+    repo_info: dict[str, str],
+    tree_ref: str,
+    *,
+    scope: str | None = None,
+) -> str:
+    """Resolve tree_ref to an immutable Git tree SHA and ensure its closure lives in Docket's store."""
+    clean_ref = (tree_ref or "").strip()
+    if not clean_ref or clean_ref.startswith("-"):
+        raise ValidationError("INVALID_CANDIDATE_TREE", f"Invalid candidate tree reference {tree_ref!r}.")
+    repo_path = Path(repo_info["path"])
+    index_path = _work_index_path(store, "res", scope=scope)
+    env = private_git_env(store, repo_info, index_path)
+    try:
+        r_rev = _run_git(repo_path, "rev-parse", "--verify", "--quiet", f"{clean_ref}^{{tree}}", env=env)
+        if r_rev.returncode != 0:
+            raise ValidationError(
+                "INVALID_CANDIDATE_TREE",
+                f"Candidate tree {clean_ref!r} does not exist or is not a Git tree.",
+            )
+        resolved_sha = r_rev.stdout.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", resolved_sha):
+            raise ValidationError(
+                "INVALID_CANDIDATE_TREE",
+                f"Candidate tree {clean_ref!r} did not resolve to a valid SHA-1 tree.",
+            )
+        _materialize_tree_closure(store, repo_path, resolved_sha, env)
+        return resolved_sha
+    finally:
+        index_path.unlink(missing_ok=True)
+
+
 def capture_tree(
     store: DocketStore, repo_root: Path | str, *, scope: str | None = None
 ) -> dict[str, Any]:
@@ -279,6 +341,7 @@ def capture_tree(
     repo_path = Path(repo_info["path"])
     index_path = _work_index_path(store, "cap", scope=scope)
     env = private_git_env(store, repo_info, index_path)
+    filter_args = _repo_filter_disable_args(repo_path, env)
     orig_index = Path(repo_info["git_dir"]) / "index"
 
     try:
@@ -303,6 +366,7 @@ def capture_tree(
             *exclude_specs,
             env=env,
             timeout=180,
+            extra_config=filter_args,
         )
         if r_add.returncode != 0:
             raise StorageError("GIT_CAPTURE_FAILED", f"git add failed: {r_add.stderr.strip()}")
@@ -326,7 +390,9 @@ def capture_tree(
                 )
                 if should_restore and pre_mode in {"100644", "100755"}:
                     flag = "--chmod=+x" if pre_mode == "100755" else "--chmod=-x"
-                    r_ch = _run_git(repo_path, "update-index", flag, "--", path_str, env=env)
+                    r_ch = _run_git(
+                        repo_path, "update-index", flag, "--", path_str, env=env, extra_config=filter_args
+                    )
                     if r_ch.returncode != 0:
                         raise StorageError(
                             "GIT_CAPTURE_FAILED",
@@ -344,6 +410,7 @@ def capture_tree(
                 "--",
                 rel_posix,
                 env=env,
+                extra_config=filter_args,
             )
             if r_rm.returncode != 0:
                 raise StorageError(
@@ -351,7 +418,7 @@ def capture_tree(
                     f"git rm --cached failed for {rel_posix}: {r_rm.stderr.strip()}",
                 )
 
-        r_write = _run_git(repo_path, "write-tree", env=env)
+        r_write = _run_git(repo_path, "write-tree", env=env, extra_config=filter_args)
         if r_write.returncode != 0:
             raise StorageError("GIT_CAPTURE_FAILED", f"write-tree failed: {r_write.stderr.strip()}")
         tree_sha = r_write.stdout.strip()
@@ -385,6 +452,7 @@ def diff_trees(
     repo_path = Path(repo_info["path"])
     index_path = _work_index_path(store, "diff", scope=scope)
     env = private_git_env(store, repo_info, index_path)
+    filter_args = _repo_filter_disable_args(repo_path, env)
     try:
         r_diff = _run_git(
             repo_path,
@@ -398,6 +466,7 @@ def diff_trees(
             env=env,
             timeout=180,
             text=False,
+            extra_config=filter_args,
         )
         if r_diff.returncode != 0:
             stderr_diff = r_diff.stderr.decode("utf-8", errors="replace").strip()
@@ -414,6 +483,7 @@ def diff_trees(
             candidate_tree,
             env=env,
             text=False,
+            extra_config=filter_args,
         )
         if r_names.returncode != 0:
             stderr_msg = r_names.stderr.decode("utf-8", errors="replace").strip()
@@ -441,6 +511,7 @@ def export_checkout(
     dest_dir: Path,
     *,
     symlink_deps: bool = True,
+    allow_managed_replace: bool = False,
     scope: str | None = None,
 ) -> Path:
     """Materialize an isolated clean checkout of tree_sha into dest_dir safely."""
@@ -451,11 +522,13 @@ def export_checkout(
     repo_path = Path(repo_info["path"]).resolve()
     project_root = store.project_root.resolve()
     target = raw_dest.resolve()
-    managed_checkouts = (store.data_root / "checkouts").resolve()
-    managed_work = (store.data_root / "work").resolve()
+    raw_checkouts = store.data_root / "checkouts"
+    raw_work = store.data_root / "work"
+    managed_checkouts = raw_checkouts.resolve()
+    managed_work = raw_work.resolve()
     is_managed = (
-        (target != managed_checkouts and target.is_relative_to(managed_checkouts))
-        or (target != managed_work and target.is_relative_to(managed_work))
+        (not raw_checkouts.is_symlink() and target != managed_checkouts and target.is_relative_to(managed_checkouts))
+        or (not raw_work.is_symlink() and target != managed_work and target.is_relative_to(managed_work))
     )
 
     if target == repo_path or target == project_root:
@@ -470,7 +543,7 @@ def export_checkout(
             "INVALID_CHECKOUT_DEST",
             f"Checkout destination {target} cannot be inside source repository or project tree.",
         )
-    if target.exists() and not is_managed:
+    if target.exists() and not (allow_managed_replace and is_managed):
         raise ValidationError(
             "DEST_ALREADY_EXISTS",
             f"Checkout destination {target} already exists; choose a new directory path.",
@@ -483,9 +556,10 @@ def export_checkout(
 
     index_path = _work_index_path(store, "exp", scope=scope)
     env = private_git_env(store, repo_info, index_path)
+    filter_args = _repo_filter_disable_args(repo_path, env)
     backup: Path | None = None
     try:
-        r_read = _run_git(repo_path, "read-tree", tree_sha, env=env)
+        r_read = _run_git(repo_path, "read-tree", tree_sha, env=env, extra_config=filter_args)
         if r_read.returncode != 0:
             raise StorageError(
                 "GIT_EXPORT_FAILED",
@@ -494,7 +568,9 @@ def export_checkout(
         prefix = str(staging)
         if not prefix.endswith(os.sep):
             prefix += os.sep
-        r_chk = _run_git(repo_path, "checkout-index", "-a", "-f", f"--prefix={prefix}", env=env)
+        r_chk = _run_git(
+            repo_path, "checkout-index", "-a", "-f", f"--prefix={prefix}", env=env, extra_config=filter_args
+        )
         if r_chk.returncode != 0:
             raise StorageError(
                 "GIT_EXPORT_FAILED",

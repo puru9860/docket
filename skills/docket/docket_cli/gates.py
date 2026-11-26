@@ -22,10 +22,12 @@ def _isolated_cmd_env(cwd: Path) -> dict[str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("PIP_CACHE_DIR", str(cwd / ".docket-tmp-pip-cache"))
     env["npm_config_cache"] = str(cwd / ".docket-tmp-npm-cache")
+    env["GIT_CEILING_DIRECTORIES"] = str(cwd.parent)
+    env["GIT_DIR"] = str(cwd / ".docket-no-git")
     return env
 
 
-def _run_shell_isolated(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, bool]:
+def _run_shell_isolated(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, str, bool]:
     proc = subprocess.Popen(
         cmd,
         shell=True,
@@ -47,11 +49,20 @@ def _run_shell_isolated(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, bo
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        out_rem, err_rem = proc.communicate()
+        try:
+            out_rem, err_rem = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            out_rem, err_rem = "", ""
         stdout = ((exc.stdout or "") if isinstance(exc.stdout, str) else "") + (out_rem or "")
         stderr = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + (err_rem or "") + "\n[TIMEOUT]"
         exit_code = 124
-    return exit_code, stdout, stderr, timed_out  # type: ignore[return-value]
+    return exit_code, stdout, stderr, timed_out
 
 
 def run_verify_commands(

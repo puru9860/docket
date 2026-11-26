@@ -132,18 +132,20 @@ def register_session_hook(
             ).fetchone()
             if ses is None:
                 session_id = new_id("ses")
+                planner_hname = f"planner-{session_id[-6:].lower()}"
                 conn.execute(
                     """
                     INSERT INTO sessions (
                         session_id, workflow_kind, workflow_id, milestone_id, role,
                         agent_name, herdr_name, harness, model, pane_id, harness_session_ref,
                         generation, status, created_at, updated_at
-                    ) VALUES (?, 'run', ?, ?, 'planner', 'planner', NULL, ?, ?, ?, ?, 1, 'active', ?, ?)
+                    ) VALUES (?, 'run', ?, ?, 'planner', 'planner', ?, ?, ?, ?, ?, 1, 'active', ?, ?)
                     """,
                     (
                         session_id,
                         run_id,
                         ms_id,
+                        planner_hname,
                         run_row["planner_harness"],
                         run_row["planner_model"],
                         (pane_id or "").strip() or None,
@@ -154,16 +156,18 @@ def register_session_hook(
                 )
             else:
                 session_id = str(ses["session_id"])
+                planner_hname = f"planner-{session_id[-6:].lower()}"
                 old_ref = str(ses["harness_session_ref"] or "").strip() or None
                 conn.execute(
                     """
                     UPDATE sessions
                     SET harness_session_ref = COALESCE(?, harness_session_ref),
                         pane_id = COALESCE(?, pane_id),
+                        herdr_name = COALESCE(herdr_name, ?),
                         updated_at = ?
                     WHERE session_id = ?
                     """,
-                    (clean_ref, (pane_id or "").strip() or None, now, session_id),
+                    (clean_ref, (pane_id or "").strip() or None, planner_hname, now, session_id),
                 )
             ses = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -253,6 +257,48 @@ def _active_session_info(
         }
 
 
+def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
+    """Return True if the session has an eligible active event with no sent/started/picked_up receipt."""
+    db_file = project_root / ".docket" / "v2" / "state.db"
+    if not db_file.is_file():
+        return False
+    store = DocketStore(project_root)
+    with store.read_tx() as conn:
+        ses_row = conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if ses_row is None or ses_row["status"] in {"retired", "closed"}:
+            return False
+        eff_kind, eff_id, eligible_targets, is_active = _session_workflow(conn, ses_row)
+        if not is_active:
+            return False
+        clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
+        params: list[Any] = [int(ses_row["last_seen_event_id"] or 0), eff_kind, eff_id]
+        if eff_kind == "run" and ses_row["milestone_id"]:
+            clauses.append("milestone_id = ?")
+            params.append(str(ses_row["milestone_id"]))
+        ev_rows = conn.execute(
+            f"SELECT event_id, target_role FROM events WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 50",
+            params,
+        ).fetchall()
+        ses_gen = int(ses_row["generation"])
+        for row in ev_rows:
+            t_role = row["target_role"]
+            if t_role is not None and t_role not in eligible_targets:
+                continue
+            dlv = conn.execute(
+                """
+                SELECT status FROM deliveries
+                WHERE event_id = ? AND session_id = ? AND generation = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (int(row["event_id"]), session_id, ses_gen),
+            ).fetchone()
+            if dlv is None or dlv["status"] not in {"sent", "started", "picked_up"}:
+                return True
+    return False
+
+
 def resolve_hook_target(
     stdin_text: str,
     *,
@@ -271,8 +317,16 @@ def resolve_hook_target(
         except ValueError:
             payload = {}
 
-    if payload.get("stop_hook_active") is True:
-        return None
+    stop_active = payload.get("stop_hook_active") is True
+
+    def _finish_hit(hit: dict[str, Any] | None) -> dict[str, Any] | None:
+        if hit is None:
+            return None
+        if stop_active:
+            if not _has_unannounced_event(Path(hit["project_root"]), str(hit["session_id"])):
+                return None
+            return {**hit, "stop_hook_active": True}
+        return hit
 
     payload_refs: list[str] = []
     for k in ("session_id", "thread_id", "conversation_id", "sessionId", "conversationId"):
@@ -317,7 +371,7 @@ def resolve_hook_target(
                     expected_ref=ref if is_native_alias else None,
                 )
                 if hit is not None:
-                    return hit
+                    return _finish_hit(hit)
 
     # Fallback: walk payload.cwd, workspacePaths[0], or cwd for local .docket/v2/state.db.
     start_path = Path(cwd).resolve()
@@ -349,7 +403,7 @@ def resolve_hook_target(
             if row is not None:
                 hit = _active_session_info(project_root, str(row["session_id"]))
                 if hit is not None:
-                    return hit
+                    return _finish_hit(hit)
 
         env_role = str(env_map.get("DOCKET_ROLE") or "").strip()
         if env_role and not ordered_refs:
@@ -367,7 +421,7 @@ def resolve_hook_target(
                 if hit is not None:
                     active_hits.append(hit)
             if len(active_hits) == 1:
-                return active_hits[0]
+                return _finish_hit(active_hits[0])
 
     return None
 
@@ -380,6 +434,7 @@ def watch_for_wake(
     workflow_id: str | None = None,
     target_role: str | None = None,
     session_id: str | None = None,
+    skip_sent: bool = False,
     timeout: float = 1.0,
     poll_interval: float = 0.05,
 ) -> tuple[int, dict[str, Any]]:
@@ -443,7 +498,8 @@ def watch_for_wake(
                         """,
                         (ev_id, session_id, ses_gen),
                     ).fetchone()
-                    if dlv is not None and dlv["status"] in {"started", "picked_up"}:
+                    consumed = {"sent", "started", "picked_up"} if skip_sent else {"started", "picked_up"}
+                    if dlv is not None and dlv["status"] in consumed:
                         continue
                     if dlv is not None:
                         existing_dlv_id = str(dlv["delivery_id"])

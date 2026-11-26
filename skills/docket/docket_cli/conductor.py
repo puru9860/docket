@@ -294,26 +294,40 @@ class Conductor:
         kind = str(ev["workflow_kind"])
         wid = str(ev["workflow_id"])
         ev_type = str(ev["event_type"])
+        payload_obj = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         if kind == "run":
-            r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (wid,)).fetchone()
+            r = conn.execute("SELECT status, repo_root FROM runs WHERE run_id = ?", (wid,)).fetchone()
             if r is None or r["status"] != "active":
                 return False
             if ev.get("milestone_id"):
                 m = conn.execute(
-                    "SELECT status FROM milestones WHERE milestone_id = ?",
+                    "SELECT status, baseline_tree, active_contract_id FROM milestones WHERE milestone_id = ?",
                     (ev["milestone_id"],),
                 ).fetchone()
-                if m is None or m["status"] in {"approved", "cancelled"}:
+                if m is None or m["status"] == "cancelled":
                     return False
                 m_st = str(m["status"])
-                if ev_type in {"contract.frozen", "contract.amended", "milestone.handed_off"} and m_st not in {"building", "changes_requested"}:
+                if m_st == "approved":
+                    return ev_type == "round.approved" and ses["role"] == "planner"
+                has_ready_baseline = (not r["repo_root"]) or (m["baseline_tree"] is not None)
+                if ev_type in {"contract.frozen", "contract.amended"}:
+                    return m_st in {"building", "changes_requested"} and has_ready_baseline
+                if ev_type == "milestone.handed_off":
+                    if ses["role"] == "reviewer":
+                        return m_st in {"submitted", "critique"}
+                    if ses["role"] == "builder":
+                        return m_st in {"building", "changes_requested"} and has_ready_baseline
                     return False
                 if ev_type == "round.changes_requested" and m_st != "changes_requested":
                     return False
                 if ev_type == "round.submitted" and m_st != "submitted":
                     return False
-                if ev_type in {"contract.critique_required", "contract.critique_overridden"} and m_st != "critique":
-                    return False
+                if ev_type in {"contract.critique_required", "contract.critique_overridden"}:
+                    if m_st != "critique":
+                        return False
+                    ev_cid = payload_obj.get("contract_id")
+                    if ev_cid and ev_cid != m["active_contract_id"]:
+                        return False
             return True
         if kind == "discuss":
             c = conn.execute(
@@ -348,15 +362,26 @@ class Conductor:
 
         if kind == "spawn":
             if target == "planner":
+                run_rows = conn.execute(
+                    """
+                    SELECT DISTINCT run_id FROM spawns
+                    WHERE batch_id = ? AND run_id IS NOT NULL AND run_id != ''
+                    """,
+                    (wid,),
+                ).fetchall()
+                if len(run_rows) != 1:
+                    return []
+                target_run_id = str(run_rows[0]["run_id"])
                 pane_filter_plain = "" if include_unlaunched else "AND pane_id IS NOT NULL AND pane_id != ''"
                 rows = conn.execute(
                     f"""
                     SELECT * FROM sessions
-                    WHERE workflow_kind = 'run' AND role = 'planner'
+                    WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
                       AND status IN ('pending', 'active', 'idle')
                       {pane_filter_plain}
                     ORDER BY created_at DESC LIMIT 1
-                    """
+                    """,
+                    (target_run_id,),
                 ).fetchall()
                 return list(rows)
             extra_clause = ""
@@ -432,8 +457,15 @@ class Conductor:
                 ).fetchall()
 
         candidates = list(rows)
-        if target:
-            candidates = [r for r in candidates if r["role"] == target or r["agent_name"] == target]
+        eff_target = target
+        if kind == "run" and target == "human":
+            r_auth = conn.execute(
+                "SELECT authority_mode FROM runs WHERE run_id = ?", (wid,)
+            ).fetchone()
+            if r_auth is not None and r_auth["authority_mode"] == "planner-proxy":
+                eff_target = "planner"
+        if eff_target:
+            candidates = [r for r in candidates if r["role"] == eff_target or r["agent_name"] == eff_target]
         return [r for r in candidates if self._event_is_actionable(conn, ev, r)]
 
     def _build_event_prompt(self, ev: dict[str, Any], ses: sqlite3.Row) -> str:
@@ -626,7 +658,22 @@ class Conductor:
                     str(ses["harness"] or "").strip()
                 )
                 if needs_launch and auto_launch:
-                    launch_res = self.ensure_session_pane(ses)
+                    try:
+                        launch_res = self.ensure_session_pane(ses)
+                    except HerdrError as exc:
+                        err_msg = f"[{exc.code}] {exc.message}"
+                        self._record_pending_delivery(ev, ses, err_msg)
+                        blocked_out.append(
+                            {
+                                "session_id": ses_id,
+                                "agent_name": ses["agent_name"],
+                                "harness": ses["harness"],
+                                "model": ses["model"],
+                                "ready": False,
+                                "error": err_msg,
+                            }
+                        )
+                        continue
                     if not launch_res.get("ready", True):
                         self._record_pending_delivery(
                             ev, ses, str(launch_res.get("error") or "agent not ready")
@@ -674,7 +721,7 @@ class Conductor:
                        d.last_nudge_at, d.updated_at, d.session_id,
                        e.workflow_kind, e.workflow_id, e.milestone_id, e.event_type,
                        e.target_role, e.payload_json,
-                       s.agent_name, s.herdr_name, s.role, s.generation, s.status AS ses_status
+                       s.agent_name, s.herdr_name, s.pane_id, s.role, s.generation, s.status AS ses_status
                 FROM deliveries d
                 JOIN events e ON e.event_id = d.event_id
                 JOIN sessions s ON s.session_id = d.session_id
@@ -711,24 +758,36 @@ class Conductor:
                     continue
             agent_name = str(row["agent_name"])
             herdr_name = _session_herdr_name(row)
-            try:
-                info = self.herdr.get_agent(herdr_name)
-            except HerdrError:
-                continue
-            if not _session_is_idle(info):
+            pane_id = str(row["pane_id"] or "").strip()
+            active_target = herdr_name
+            info: dict[str, Any] = {}
+            for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
+                try:
+                    info = self.herdr.get_agent(cand)
+                    active_target = cand
+                    break
+                except HerdrError:
+                    continue
+            if not info or not _session_is_idle(info):
                 continue
 
             payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
             try:
-                self.herdr.prompt_agent(herdr_name, payload_text, wait_working=True, timeout_ms=2000)
-                after_info = self.herdr.get_agent(herdr_name)
-                confirmed = _session_is_busy(after_info)
+                self.herdr.prompt_agent(active_target, payload_text, wait_working=True, timeout_ms=2000)
+                try:
+                    after_info = self.herdr.get_agent(active_target)
+                    confirmed = _session_is_busy(after_info)
+                except HerdrError:
+                    confirmed = False
                 new_status = "started" if confirmed else "sent"
                 err = None
             except HerdrError as exc:
                 confirmed = False
-                new_status = "failed"
                 err = f"[{exc.code}] {exc.message}"
+                if exc.code in {"timeout", "agent_prompt_stalled", "HERDR_TIMEOUT"}:
+                    new_status = "sent"
+                else:
+                    new_status = "failed"
 
             new_attempt = int(row["attempt"]) + 1
             now_iso = utc_now()

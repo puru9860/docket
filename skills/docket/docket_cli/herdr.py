@@ -216,6 +216,7 @@ def deliver_to_session(
 
     agent_name = str(ses["agent_name"])
     herdr_name = str(ses["herdr_name"] or "").strip() or normalize_herdr_name(agent_name)
+    pane_id = str(ses["pane_id"] or "").strip()
     generation = int(ses["generation"])
 
     # Slow I/O (blob write) runs BEFORE write_tx().
@@ -257,18 +258,30 @@ def deliver_to_session(
     final_status = "sent"
     error_text: str | None = None
     turn_confirmed = False
+    active_target = herdr_name
 
     try:
-        herdr.prompt_agent(herdr_name, payload_text, wait_working=True, timeout_ms=2500)
         try:
-            info = herdr.get_agent(herdr_name)
+            herdr.prompt_agent(active_target, payload_text, wait_working=True, timeout_ms=2500)
+        except HerdrError as first_exc:
+            if first_exc.code == "agent_not_found" and pane_id and pane_id != active_target:
+                active_target = pane_id
+                herdr.prompt_agent(active_target, payload_text, wait_working=True, timeout_ms=2500)
+            else:
+                raise
+        try:
+            info = herdr.get_agent(active_target)
             turn_confirmed = _agent_is_busy(info)
         except HerdrError:
             turn_confirmed = False
         final_status = "started" if turn_confirmed else "sent"
     except HerdrError as exc:
-        final_status = "failed"
         error_text = f"[{exc.code}] {exc.message}"
+        if exc.code in {"timeout", "agent_prompt_stalled", "HERDR_TIMEOUT"}:
+            # Input reached the pane, only waiting for status transition timed out.
+            final_status = "sent"
+        else:
+            final_status = "failed"
 
     with store.write_tx() as conn:
         conn.execute(

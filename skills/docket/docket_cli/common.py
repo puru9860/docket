@@ -13,7 +13,7 @@ import shutil
 from typing import Any
 
 VERSION = "2.0.0-dev"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def utc_now() -> str:

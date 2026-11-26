@@ -468,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--workflow-id")
     p_watch.add_argument("--target-role")
     p_watch.add_argument("--session-id")
+    p_watch.add_argument("--skip-sent", action="store_true")
     p_watch.add_argument("--timeout", type=float, default=1.0)
     p_watch.add_argument("--poll-interval", type=float, default=0.05)
 
@@ -482,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cond = sub.add_parser("conduct", parents=[common], help="Run foreground Herdr delivery and idle fallback loop")
     p_cond.add_argument("--once", action="store_true")
     p_cond.add_argument("--after", type=int, default=None)
-    p_cond.add_argument("--max-steps", type=int, default=20)
+    p_cond.add_argument("--max-steps", type=int, default=None)
     p_cond.add_argument("--poll-interval", type=float, default=0.2)
     p_cond.add_argument("--timeout", type=float)
 
@@ -536,29 +537,40 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
     env_session_id = os.environ.get("DOCKET_SESSION_ID", "").strip()
 
     if env_session_id and store.db_path.is_file() and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch"}:
+        from .errors import AuthError
+
         with store.read_tx() as conn:
             ses = conn.execute(
-                "SELECT role, status FROM sessions WHERE session_id = ?",
+                "SELECT role, status, workflow_kind, workflow_id FROM sessions WHERE session_id = ?",
                 (env_session_id,),
             ).fetchone()
-        if ses is not None:
-            if ses["status"] in {"retired", "closed"}:
-                from .errors import AuthError
-
-                raise AuthError(
-                    "SESSION_RETIRED",
-                    f"Bound session {env_session_id!r} is {ses['status']!r} and can no longer execute commands.",
-                )
-            bound_role = str(ses["role"])
-            requested = (explicit or env_caller or env_role or bound_role).strip()
-            if requested != bound_role:
-                from .errors import AuthError
-
+        if ses is None:
+            raise AuthError(
+                "SESSION_NOT_FOUND",
+                f"Bound DOCKET_SESSION_ID {env_session_id!r} was not found in store {store.project_root}.",
+            )
+        if ses["status"] in {"retired", "closed"}:
+            raise AuthError(
+                "SESSION_RETIRED",
+                f"Bound session {env_session_id!r} is {ses['status']!r} and can no longer execute commands.",
+            )
+        bound_role = str(ses["role"])
+        requested = (explicit or env_caller or env_role or bound_role).strip()
+        if requested != bound_role:
+            allow_2role_builder = False
+            if bound_role == "planner" and requested == "builder" and ses["workflow_kind"] == "run":
+                with store.read_tx() as conn:
+                    r_row = conn.execute(
+                        "SELECT role_mode FROM runs WHERE run_id = ?",
+                        (ses["workflow_id"],),
+                    ).fetchone()
+                allow_2role_builder = r_row is not None and r_row["role_mode"] == "2-role"
+            if not allow_2role_builder:
                 raise AuthError(
                     "CALLER_MISMATCH",
                     f"Bound session {env_session_id!r} has role {bound_role!r}, cannot act as {requested!r}.",
                 )
-            return bound_role
+        return requested
 
     if explicit:
         return str(explicit)
@@ -1003,6 +1015,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             workflow_id=args.workflow_id,
             target_role=args.target_role,
             session_id=args.session_id,
+            skip_sent=args.skip_sent,
             timeout=args.timeout,
             poll_interval=args.poll_interval,
         )
@@ -1036,9 +1049,10 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         )
         if args.once:
             return conductor.step(after_event_id=after_cursor)
+        max_steps = args.max_steps if args.max_steps is not None else (0 if args.timeout is not None else 20)
         return conductor.run_loop(
             after_event_id=after_cursor,
-            max_steps=args.max_steps,
+            max_steps=max_steps,
             poll_interval=args.poll_interval,
             timeout=args.timeout,
         )
@@ -1081,7 +1095,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             return target or {}
         if target is None:
             return {"__raw_text__": ""}
-        return {"__raw_text__": f"{target['project_root']}\t{target['session_id']}\n"}
+        skip_flag = 1 if target.get("stop_hook_active") else 0
+        return {"__raw_text__": f"{target['project_root']}\t{target['session_id']}\t{skip_flag}\n"}
 
     if args.cmd == "session" and args.subcmd == "register":
         return register_session_hook(
