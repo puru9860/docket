@@ -20,6 +20,7 @@ from .catalog import (
 )
 from .collab import CollabEngine
 from .common import SCHEMA_VERSION, VERSION
+from .conductor import Conductor
 from .engine import DocketEngine
 from .errors import DocketError, ValidationError
 from .feedback import (
@@ -30,6 +31,7 @@ from .feedback import (
     resolve_state_dir,
     review_profile_candidates,
 )
+from .herdr import HerdrClient
 from .prompts import (
     get_help_text,
     render_builder_prompt,
@@ -37,6 +39,8 @@ from .prompts import (
     render_reviewer_prompt,
 )
 from .storage import DocketStore
+from .usage import parse_transcript_usage, record_usage_feedback, sync_skill
+from .wakes import ack_pickup, run_doctor, watch_for_wake
 
 
 def _load_json_input(raw: str | None, *, default: Any = None) -> Any:
@@ -455,6 +459,42 @@ def build_parser() -> argparse.ArgumentParser:
     # help
     p_hlp = sub.add_parser("help", parents=[common], help="Show role or workflow playbook")
     p_hlp.add_argument("topic")
+
+    # watch / ack-pickup / doctor / conduct / usage / sync
+    p_watch = sub.add_parser("watch", parents=[common], help="Watch outbox events for Stop-hook wake (exit 3)")
+    p_watch.add_argument("--after", type=int, default=0)
+    p_watch.add_argument("--workflow-kind")
+    p_watch.add_argument("--workflow-id")
+    p_watch.add_argument("--target-role")
+    p_watch.add_argument("--session-id")
+    p_watch.add_argument("--timeout", type=float, default=1.0)
+    p_watch.add_argument("--poll-interval", type=float, default=0.05)
+
+    p_ack = sub.add_parser("ack-pickup", parents=[common], help="Confirm generation-bound pickup of delivery")
+    p_ack.add_argument("--delivery", required=True)
+    p_ack.add_argument("--session", required=True)
+    p_ack.add_argument("--generation", type=int, required=True)
+
+    p_doc = sub.add_parser("doctor", parents=[common], help="Diagnose runtime, hooks, and wake delivery")
+    p_doc.add_argument("--test-wake", action="store_true")
+
+    p_cond = sub.add_parser("conduct", parents=[common], help="Run foreground Herdr delivery and idle fallback loop")
+    p_cond.add_argument("--once", action="store_true")
+    p_cond.add_argument("--after", type=int, default=0)
+    p_cond.add_argument("--max-steps", type=int, default=20)
+    p_cond.add_argument("--poll-interval", type=float, default=0.2)
+    p_cond.add_argument("--timeout", type=float)
+
+    p_use = sub.add_parser("usage", parents=[common], help="Read transcript token usage and optionally record")
+    p_use.add_argument("--harness", required=True)
+    p_use.add_argument("--transcript", required=True)
+    p_use.add_argument("--record", action="store_true")
+    p_use.add_argument("--run-id", default="")
+    p_use.add_argument("--role", default="")
+
+    p_sync = sub.add_parser("sync", parents=[common], help="Dry-run or apply explicit skill sync")
+    p_sync.add_argument("--target", required=True)
+    p_sync.add_argument("--apply", action="store_true")
 
     return parser
 
@@ -896,6 +936,60 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
     if args.cmd == "help":
         return {"topic": args.topic, "text": get_help_text(args.topic)}
 
+    if args.cmd == "watch":
+        exit_code, payload = watch_for_wake(
+            store,
+            after_event_id=args.after,
+            workflow_kind=args.workflow_kind,
+            workflow_id=args.workflow_id,
+            target_role=args.target_role,
+            session_id=args.session_id,
+            timeout=args.timeout,
+            poll_interval=args.poll_interval,
+        )
+        return {"__exit_code__": exit_code, **payload}
+
+    if args.cmd == "ack-pickup":
+        return ack_pickup(
+            store,
+            delivery_id=args.delivery,
+            session_id=args.session,
+            generation=args.generation,
+            caller=caller,
+            request_id=request_id,
+        )
+
+    if args.cmd == "doctor":
+        return run_doctor(store, test_wake=args.test_wake, config_dir=resolve_config_dir())
+
+    if args.cmd == "conduct":
+        conductor = Conductor(store, HerdrClient(store.project_root))
+        if args.once:
+            return conductor.step(after_event_id=args.after)
+        return conductor.run_loop(
+            after_event_id=args.after,
+            max_steps=args.max_steps,
+            poll_interval=args.poll_interval,
+            timeout=args.timeout,
+        )
+
+    if args.cmd == "usage":
+        usage = parse_transcript_usage(args.harness, args.transcript)
+        if args.record:
+            rec = record_usage_feedback(
+                usage,
+                run_id=args.run_id,
+                role=args.role,
+                state_dir=resolve_state_dir(),
+            )
+            usage["recorded"] = True
+            usage["record_at"] = rec["at"]
+        return usage
+
+    if args.cmd == "sync":
+        skill_src = Path(__file__).resolve().parent.parent
+        return sync_skill(skill_src, args.target, apply=args.apply)
+
     parser.error(f"Unknown command: {args.cmd}")
     raise AssertionError("unreachable")
 
@@ -907,8 +1001,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         payload = _dispatch(args, parser)
-        _print_output(payload, as_json=as_json)
-        return 0
+        exit_code = 0
+        if isinstance(payload, dict) and "__exit_code__" in payload:
+            exit_code = int(payload.pop("__exit_code__"))
+        if args.cmd == "watch" and not as_json:
+            if payload.get("banner"):
+                print(payload["banner"])
+        else:
+            _print_output(payload, as_json=as_json)
+        return exit_code
     except DocketError as exc:
         if as_json:
             print(json.dumps(exc.to_dict(), indent=2, ensure_ascii=False), file=sys.stderr)

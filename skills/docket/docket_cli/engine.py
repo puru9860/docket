@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from .auth import authorize
-from .common import canonical_json, ensure_private_dir, new_id, sha256_json, utc_now
+from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, sha256_json, utc_now
 from .errors import ConflictError, NotFoundError, ValidationError
 from .evidence import capture_tree, diff_trees, export_checkout, inspect_repo
 from .gates import probe_baseline, run_fix_fail_before_gate, run_verify_commands
@@ -2777,7 +2777,9 @@ class DocketEngine:
                 "event_id": event_id,
             }
 
-        return self.store.run_idempotent(request_id, "run.finish", caller, payload, op)
+        res = self.store.run_idempotent(request_id, "run.finish", caller, payload, op)
+        res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
+        return res
 
     def cancel_run(
         self,
@@ -2833,7 +2835,9 @@ class DocketEngine:
                 "event_id": event_id,
             }
 
-        return self.store.run_idempotent(request_id, "run.cancel", caller, payload, op)
+        res = self.store.run_idempotent(request_id, "run.cancel", caller, payload, op)
+        res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
+        return res
 
     # ------------------------------------------------------------------
     # Consistent Snapshot & Read API

@@ -68,6 +68,7 @@ _COLLAB_COMMANDS: frozenset[str] = frozenset(
         "spawn.create",
         "spawn.complete",
         "spawn.fail",
+        "delivery.ack",
     }
 )
 
