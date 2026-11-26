@@ -19,6 +19,13 @@ GIT_FIXED_CONFIG: tuple[str, ...] = (
     "-c", "diff.submodule=short",
     "-c", "core.quotePath=false",
     "-c", "color.ui=false",
+    "-c", "core.splitIndex=false",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.untrackedCache=false",
+    "-c", "core.autocrlf=false",
+    "-c", "filter.lfs.process=",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.smudge=",
 )
 
 GIT_CALLER_ENV: tuple[str, ...] = (
@@ -56,11 +63,13 @@ def _run_git(
     env: dict[str, str] | None = None,
     timeout: int = 120,
     text: bool = True,
+    input_data: bytes | str | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(
         ["git", *GIT_FIXED_CONFIG, *args],
         cwd=str(cwd),
         env=env if env is not None else git_env(),
+        input=input_data,
         capture_output=True,
         text=text,
         encoding="utf-8" if text else None,
@@ -158,42 +167,188 @@ def _work_index_path(
     return work_dir / f"{prefix}-{new_id()}"
 
 
+def _docket_exclude_paths(store: DocketStore, repo_path: Path) -> tuple[list[str], list[str]]:
+    rel_dirs: list[str] = []
+    pathspecs: list[str] = []
+    for candidate_docket in (store.project_root / ".docket", repo_path / ".docket"):
+        try:
+            rel = os.path.relpath(candidate_docket.resolve(), repo_path)
+        except ValueError:
+            continue
+        if rel != os.curdir and not rel.startswith(os.pardir):
+            rel_posix = rel.replace(os.sep, "/")
+            if rel_posix not in rel_dirs:
+                rel_dirs.append(rel_posix)
+                pathspecs.append(f":(exclude){rel_posix}")
+    return rel_dirs, pathspecs
+
+
+def _read_index_stage(repo_path: Path, env: dict[str, str]) -> dict[str, tuple[str, str]]:
+    res = _run_git(repo_path, "ls-files", "--stage", "-z", env=env, text=False)
+    if res.returncode != 0:
+        return {}
+    entries: dict[str, tuple[str, str]] = {}
+    for rec in res.stdout.split(b"\0"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta, raw_path = rec.split(b"\t", 1)
+        parts = meta.decode("utf-8", errors="replace").split()
+        if len(parts) < 3:
+            continue
+        entries[raw_path.decode("utf-8", errors="surrogateescape")] = (parts[0], parts[1])
+    return entries
+
+
+def _read_head_modes(repo_path: Path, head: str, env: dict[str, str]) -> dict[str, str]:
+    if not head:
+        return {}
+    res = _run_git(repo_path, "ls-tree", "-r", "-z", head, env=env, text=False)
+    if res.returncode != 0:
+        return {}
+    modes: dict[str, str] = {}
+    for rec in res.stdout.split(b"\0"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta, raw_path = rec.split(b"\t", 1)
+        parts = meta.decode("utf-8", errors="replace").split()
+        if len(parts) >= 1:
+            modes[raw_path.decode("utf-8", errors="surrogateescape")] = parts[0]
+    return modes
+
+
+def _materialize_tree_closure(
+    store: DocketStore, repo_path: Path, tree_sha: str, env_with_alt: dict[str, str]
+) -> None:
+    """Copy any objects reachable from tree_sha into store.git_objects_dir without alternates."""
+    r_objs = _run_git(repo_path, "rev-list", "--objects", tree_sha, env=env_with_alt, text=False)
+    if r_objs.returncode != 0:
+        err = r_objs.stderr.decode("utf-8", errors="replace").strip()
+        raise StorageError("GIT_CAPTURE_FAILED", f"git rev-list failed: {err}")
+
+    shas: list[bytes] = []
+    seen: set[bytes] = set()
+    for line in r_objs.stdout.splitlines():
+        oid = line.split(b" ", 1)[0].strip()
+        if oid and oid not in seen:
+            seen.add(oid)
+            shas.append(oid)
+    if not shas:
+        return
+
+    env_local = {k: v for k, v in env_with_alt.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+    r_check = _run_git(
+        repo_path,
+        "cat-file",
+        "--batch-check=%(objectname)",
+        env=env_local,
+        text=False,
+        input_data=b"\n".join(shas) + b"\n",
+    )
+    missing: list[bytes] = []
+    for raw_line in r_check.stdout.splitlines():
+        if raw_line.endswith(b" missing"):
+            missing.append(raw_line.split(b" ", 1)[0])
+    if not missing:
+        return
+
+    pack_prefix = store.git_objects_dir / "pack" / f"docket-{new_id()}"
+    r_pack = _run_git(
+        repo_path,
+        "pack-objects",
+        "--quiet",
+        str(pack_prefix),
+        env=env_with_alt,
+        text=False,
+        input_data=b"\n".join(missing) + b"\n",
+    )
+    if r_pack.returncode != 0:
+        err = r_pack.stderr.decode("utf-8", errors="replace").strip()
+        raise StorageError("GIT_CAPTURE_FAILED", f"git pack-objects failed: {err}")
+
+    r_verify = _run_git(repo_path, "rev-list", "--objects", tree_sha, env=env_local, text=False)
+    if r_verify.returncode != 0:
+        err = r_verify.stderr.decode("utf-8", errors="replace").strip()
+        raise StorageError("GIT_CAPTURE_FAILED", f"self-contained object check failed: {err}")
+
+
 def capture_tree(
     store: DocketStore, repo_root: Path | str, *, scope: str | None = None
 ) -> dict[str, Any]:
-    """Capture the entire working tree into Docket's private object store cleanly."""
+    """Capture the working tree + staged modes into Docket's private object store cleanly."""
     repo_info = inspect_repo(repo_root)
     repo_path = Path(repo_info["path"])
     index_path = _work_index_path(store, "cap", scope=scope)
     env = private_git_env(store, repo_info, index_path)
+    orig_index = Path(repo_info["git_dir"]) / "index"
 
     try:
-        r_empty = _run_git(repo_path, "read-tree", "--empty", env=env)
-        if r_empty.returncode != 0:
-            raise StorageError("GIT_CAPTURE_FAILED", f"read-tree failed: {r_empty.stderr.strip()}")
+        if orig_index.is_file():
+            shutil.copyfile(orig_index, index_path)
+            pre_stage = _read_index_stage(repo_path, env)
+        else:
+            r_empty = _run_git(repo_path, "read-tree", "--empty", env=env)
+            if r_empty.returncode != 0:
+                raise StorageError("GIT_CAPTURE_FAILED", f"read-tree failed: {r_empty.stderr.strip()}")
+            pre_stage = {}
 
-        r_add = _run_git(repo_path, "add", "--all", "--", ".", env=env, timeout=180)
+        rel_dockets, exclude_specs = _docket_exclude_paths(store, repo_path)
+        head_modes = _read_head_modes(repo_path, repo_info["head"], env)
+
+        r_add = _run_git(
+            repo_path,
+            "add",
+            "--all",
+            "--",
+            ".",
+            *exclude_specs,
+            env=env,
+            timeout=180,
+        )
         if r_add.returncode != 0:
             raise StorageError("GIT_CAPTURE_FAILED", f"git add failed: {r_add.stderr.strip()}")
 
-        # Never capture Docket's own .docket state directories as candidate/baseline code.
-        for candidate_docket in (store.project_root / ".docket", repo_path / ".docket"):
-            try:
-                rel = os.path.relpath(candidate_docket.resolve(), repo_path)
-            except ValueError:
-                continue
-            if rel != os.curdir and not rel.startswith(os.pardir):
-                rel_posix = rel.replace(os.sep, "/")
-                _run_git(
-                    repo_path,
-                    "rm",
-                    "-r",
-                    "--cached",
-                    "--ignore-unmatch",
-                    "-f",
-                    "--",
-                    rel_posix,
-                    env=env,
+        if pre_stage:
+            post_stage = _read_index_stage(repo_path, env)
+            for path_str, (pre_mode, pre_sha) in pre_stage.items():
+                if path_str not in post_stage:
+                    continue
+                post_mode, post_sha = post_stage[path_str]
+                if post_sha != pre_sha or post_mode == pre_mode:
+                    continue
+                head_mode = head_modes.get(path_str)
+                should_restore = (
+                    (head_mode is not None and pre_mode != head_mode and post_mode == head_mode)
+                    or (
+                        head_mode is None
+                        and pre_mode == "100755"
+                        and not os.access(repo_path / path_str, os.X_OK)
+                    )
+                )
+                if should_restore and pre_mode in {"100644", "100755"}:
+                    flag = "--chmod=+x" if pre_mode == "100755" else "--chmod=-x"
+                    r_ch = _run_git(repo_path, "update-index", flag, "--", path_str, env=env)
+                    if r_ch.returncode != 0:
+                        raise StorageError(
+                            "GIT_CAPTURE_FAILED",
+                            f"git update-index failed for {path_str}: {r_ch.stderr.strip()}",
+                        )
+
+        for rel_posix in rel_dockets:
+            r_rm = _run_git(
+                repo_path,
+                "rm",
+                "-r",
+                "--cached",
+                "--ignore-unmatch",
+                "-f",
+                "--",
+                rel_posix,
+                env=env,
+            )
+            if r_rm.returncode != 0:
+                raise StorageError(
+                    "GIT_CAPTURE_FAILED",
+                    f"git rm --cached failed for {rel_posix}: {r_rm.stderr.strip()}",
                 )
 
         r_write = _run_git(repo_path, "write-tree", env=env)
@@ -202,6 +357,8 @@ def capture_tree(
         tree_sha = r_write.stdout.strip()
         if not tree_sha:
             raise StorageError("GIT_CAPTURE_FAILED", "git write-tree returned an empty SHA.")
+
+        _materialize_tree_closure(store, repo_path, tree_sha, env)
 
         return {
             "tree_sha": tree_sha,
@@ -224,7 +381,7 @@ def diff_trees(
     *,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    """Compute diff text and sorted changed paths between two private-store trees."""
+    """Compute diff bytes/text and sorted changed paths between two private-store trees."""
     repo_path = Path(repo_info["path"])
     index_path = _work_index_path(store, "diff", scope=scope)
     env = private_git_env(store, repo_info, index_path)
@@ -240,9 +397,11 @@ def diff_trees(
             candidate_tree,
             env=env,
             timeout=180,
+            text=False,
         )
         if r_diff.returncode != 0:
-            raise StorageError("GIT_DIFF_FAILED", f"git diff failed: {r_diff.stderr.strip()}")
+            stderr_diff = r_diff.stderr.decode("utf-8", errors="replace").strip()
+            raise StorageError("GIT_DIFF_FAILED", f"git diff failed: {stderr_diff}")
 
         r_names = _run_git(
             repo_path,
@@ -261,12 +420,14 @@ def diff_trees(
             raise StorageError("GIT_DIFF_FAILED", f"git diff --name-only failed: {stderr_msg}")
 
         changed_paths = sorted(
-            part.decode("utf-8", errors="surrogateescape")
+            part.decode("utf-8", errors="replace")
             for part in r_names.stdout.split(b"\0")
             if part
         )
+        diff_bytes = bytes(r_diff.stdout or b"")
         return {
-            "diff_text": r_diff.stdout,
+            "diff_bytes": diff_bytes,
+            "diff_text": diff_bytes.decode("utf-8", errors="replace"),
             "changed_paths": changed_paths,
         }
     finally:
@@ -282,19 +443,47 @@ def export_checkout(
     symlink_deps: bool = True,
     scope: str | None = None,
 ) -> Path:
-    """Materialize an isolated clean checkout of tree_sha into dest_dir."""
+    """Materialize an isolated clean checkout of tree_sha into dest_dir safely."""
+    raw_dest = Path(dest_dir)
+    if raw_dest.is_symlink():
+        raise ValidationError("INVALID_CHECKOUT_DEST", f"Checkout destination {raw_dest} cannot be a symlink.")
+
     repo_path = Path(repo_info["path"]).resolve()
-    target = Path(dest_dir).resolve()
-    if target == repo_path:
+    project_root = store.project_root.resolve()
+    target = raw_dest.resolve()
+    managed_checkouts = (store.data_root / "checkouts").resolve()
+    managed_work = (store.data_root / "work").resolve()
+    is_managed = (
+        (target != managed_checkouts and target.is_relative_to(managed_checkouts))
+        or (target != managed_work and target.is_relative_to(managed_work))
+    )
+
+    if target == repo_path or target == project_root:
         raise ValidationError("INVALID_CHECKOUT_DEST", "Cannot export checkout over source repository.")
-    if target.exists():
-        shutil.rmtree(target)
-    ensure_private_dir(target.parent)
-    target.mkdir(parents=True, exist_ok=True)
-    os.chmod(target, 0o700)
+    if repo_path.is_relative_to(target) or project_root.is_relative_to(target):
+        raise ValidationError(
+            "INVALID_CHECKOUT_DEST",
+            f"Checkout destination {target} cannot be an ancestor of repository or project root.",
+        )
+    if (target.is_relative_to(repo_path) or target.is_relative_to(project_root)) and not is_managed:
+        raise ValidationError(
+            "INVALID_CHECKOUT_DEST",
+            f"Checkout destination {target} cannot be inside source repository or project tree.",
+        )
+    if target.exists() and not is_managed:
+        raise ValidationError(
+            "DEST_ALREADY_EXISTS",
+            f"Checkout destination {target} already exists; choose a new directory path.",
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.parent / f".docket-exp-{new_id()}"
+    staging.mkdir(mode=0o700)
+    os.chmod(staging, 0o700)
 
     index_path = _work_index_path(store, "exp", scope=scope)
     env = private_git_env(store, repo_info, index_path)
+    backup: Path | None = None
     try:
         r_read = _run_git(repo_path, "read-tree", tree_sha, env=env)
         if r_read.returncode != 0:
@@ -302,7 +491,7 @@ def export_checkout(
                 "GIT_EXPORT_FAILED",
                 f"git read-tree {tree_sha} failed: {r_read.stderr.strip()}",
             )
-        prefix = str(target)
+        prefix = str(staging)
         if not prefix.endswith(os.sep):
             prefix += os.sep
         r_chk = _run_git(repo_path, "checkout-index", "-a", "-f", f"--prefix={prefix}", env=env)
@@ -311,20 +500,36 @@ def export_checkout(
                 "GIT_EXPORT_FAILED",
                 f"git checkout-index failed: {r_chk.stderr.strip()}",
             )
+
+        if symlink_deps:
+            for dep_name in READONLY_DEP_DIRS:
+                src_dep = repo_path / dep_name
+                dst_dep = staging / dep_name
+                if not src_dep.is_dir() or dst_dep.exists() or dst_dep.is_symlink():
+                    continue
+                resolved_src = src_dep.resolve()
+                try:
+                    resolved_src.relative_to(repo_path)
+                except ValueError:
+                    continue
+                dst_dep.symlink_to(resolved_src)
+
+        if target.exists():
+            backup = target.parent / f".docket-bak-{new_id()}"
+            os.replace(target, backup)
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists() and not target.exists():
+            try:
+                os.replace(backup, target)
+            except OSError:
+                pass
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    else:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
     finally:
         index_path.unlink(missing_ok=True)
-
-    if symlink_deps:
-        for dep_name in READONLY_DEP_DIRS:
-            src_dep = repo_path / dep_name
-            dst_dep = target / dep_name
-            if not src_dep.is_dir() or dst_dep.exists() or dst_dep.is_symlink():
-                continue
-            resolved_src = src_dep.resolve()
-            try:
-                resolved_src.relative_to(repo_path)
-            except ValueError:
-                continue
-            dst_dep.symlink_to(resolved_src)
 
     return target

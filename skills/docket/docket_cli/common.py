@@ -44,11 +44,32 @@ def new_id(prefix: str = "") -> str:
     return secrets.token_hex(12)
 
 
+def _fsync_dir(path: Path) -> None:
+    dir_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def ensure_private_dir(path: Path) -> Path:
-    """Create path and any missing parents, enforcing 0o700 on path."""
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-    return path
+    """Create path and any missing parents, enforcing 0o700 and durability on new dirs."""
+    resolved = Path(path)
+    missing: list[Path] = []
+    cur = resolved
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    resolved.mkdir(parents=True, exist_ok=True)
+    for d in reversed(missing):
+        if d == resolved or resolved.is_relative_to(d):
+            os.chmod(d, 0o700)
+        if d.parent.exists():
+            _fsync_dir(d.parent)
+    os.chmod(resolved, 0o700)
+    return resolved
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -75,31 +96,33 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
         os.close(fd)
 
     os.replace(tmp_path, path)
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    _fsync_dir(path.parent)
+
+
+def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
+    if not target.exists():
+        return False
+    def _on_error(_fn: Any, p: str, exc_info: Any) -> None:
+        errors.append(f"{p}: {exc_info[1]}")
+
+    shutil.rmtree(target, onerror=_on_error)
+    return not target.exists()
 
 
 def cleanup_run_workdirs(data_root: Path, run_id: str) -> dict[str, Any]:
     """Remove temporary --checkout exports and run-scoped work directory for run_id only."""
-    removed_checkout = False
+    errors: list[str] = []
     chk_dir = data_root / "checkouts" / run_id
-    if chk_dir.exists():
-        shutil.rmtree(chk_dir, ignore_errors=True)
-        removed_checkout = True
+    removed_checkout = _remove_dir_tree(chk_dir, errors)
 
-    removed_work = False
     run_work_dir = data_root / "work" / run_id
-    if run_work_dir.exists():
-        shutil.rmtree(run_work_dir, ignore_errors=True)
-        removed_work = True
+    removed_work = _remove_dir_tree(run_work_dir, errors)
 
     return {
         "run_id": run_id,
         "removed_checkout": removed_checkout,
         "removed_work": removed_work,
+        "errors": errors,
     }
 
 

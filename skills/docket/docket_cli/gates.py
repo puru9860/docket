@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import time
 from typing import Any
@@ -13,6 +15,43 @@ from .evidence import export_checkout
 from .storage import DocketStore
 
 _IMPORT_ERROR_MARKERS: tuple[str, ...] = ("ImportError", "ModuleNotFoundError")
+
+
+def _isolated_cmd_env(cwd: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("PIP_CACHE_DIR", str(cwd / ".docket-tmp-pip-cache"))
+    env["npm_config_cache"] = str(cwd / ".docket-tmp-npm-cache")
+    return env
+
+
+def _run_shell_isolated(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=str(cwd),
+        env=_isolated_cmd_env(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        exit_code = int(proc.returncode or 0)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out_rem, err_rem = proc.communicate()
+        stdout = ((exc.stdout or "") if isinstance(exc.stdout, str) else "") + (out_rem or "")
+        stderr = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + (err_rem or "") + "\n[TIMEOUT]"
+        exit_code = 124
+    return exit_code, stdout, stderr, timed_out  # type: ignore[return-value]
 
 
 def run_verify_commands(
@@ -32,24 +71,7 @@ def run_verify_commands(
 
     for cmd in clean_cmds:
         t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            exit_code = int(proc.returncode)
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            exit_code = 124
-            stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            stderr = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + "\n[TIMEOUT]"
-            timed_out = True
+        exit_code, stdout, stderr, timed_out = _run_shell_isolated(cmd, cwd, timeout)
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         if exit_code != 0:
@@ -75,21 +97,10 @@ def run_verify_commands(
     }
 
 
-def _run_shell_cmd(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        combined = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        return int(proc.returncode), combined
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        return 124, out + "\n[TIMEOUT]"
+def _run_shell_cmd(cmd: str, cwd: Path, timeout: int) -> tuple[int, str, bool]:
+    exit_code, stdout, stderr, timed_out = _run_shell_isolated(cmd, cwd, timeout)
+    combined = (stdout or "") + (("\n" + stderr) if stderr else "")
+    return exit_code, combined, timed_out
 
 
 def run_fix_fail_before_gate(
@@ -121,16 +132,19 @@ def run_fix_fail_before_gate(
         any_na = False
 
         for crit_id, cmd in sorted(fix_checks.items()):
-            b_code, b_out = _run_shell_cmd(cmd, base_dir, timeout)
-            c_code, c_out = _run_shell_cmd(cmd, cand_dir, timeout)
+            b_code, b_out, b_timeout = _run_shell_cmd(cmd, base_dir, timeout)
+            c_code, c_out, c_timeout = _run_shell_cmd(cmd, cand_dir, timeout)
 
-            if b_code != 0 and any(m in b_out for m in _IMPORT_ERROR_MARKERS):
+            if b_timeout or b_code in (126, 127):
+                status = "infra_error"
+                any_failed = True
+            elif b_code != 0 and any(m in b_out for m in _IMPORT_ERROR_MARKERS):
                 status = "not_applicable"
                 any_na = True
             elif b_code == 0:
                 status = "failed_baseline_passed"
                 any_failed = True
-            elif c_code != 0:
+            elif c_timeout or c_code != 0:
                 status = "failed_candidate"
                 any_failed = True
             else:
@@ -143,6 +157,8 @@ def run_fix_fail_before_gate(
                     "status": status,
                     "baseline_exit": b_code,
                     "candidate_exit": c_code,
+                    "baseline_timed_out": b_timeout,
+                    "candidate_timed_out": c_timeout,
                     "baseline_output_excerpt": b_out[-500:],
                     "candidate_output_excerpt": c_out[-500:],
                 }
@@ -175,10 +191,13 @@ def probe_baseline(
     base_dir = work_root / f"probe-{new_id()}"
     try:
         export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, scope=scope)
-        exit_code, output = _run_shell_cmd(cmd, base_dir, timeout)
+        exit_code, output, timed_out = _run_shell_cmd(cmd, base_dir, timeout)
+        infra_error = bool(timed_out or exit_code in (126, 127))
         return {
-            "baseline_reproduced": exit_code != 0,
+            "baseline_reproduced": bool(exit_code != 0 and not infra_error),
             "exit_code": exit_code,
+            "timed_out": timed_out,
+            "infra_error": infra_error,
             "output": output,
         }
     finally:

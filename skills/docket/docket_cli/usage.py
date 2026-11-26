@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 from typing import Any
 
-from .common import VERSION, cleanup_run_workdirs, ensure_private_dir
+from .common import VERSION, cleanup_run_workdirs, ensure_private_dir, new_id
 from .errors import ValidationError
 from .feedback import append_feedback
 from .storage import DocketStore
@@ -78,7 +80,7 @@ def discover_session_transcripts(
         if not mains:
             return []
         extra_dir = mains[0].parent / sid
-        extras = sorted(p for p in extra_dir.rglob("*") if p.is_file()) if extra_dir.is_dir() else []
+        extras = sorted(p for p in extra_dir.rglob("*.jsonl") if p.is_file()) if extra_dir.is_dir() else []
         return [mains[0], *extras]
 
     if kind == "codex":
@@ -108,6 +110,7 @@ def _add_model_usage(
     cache_read: int = 0,
     cache_write: int = 0,
     reasoning: int = 0,
+    total_includes_cache: bool = True,
 ) -> None:
     key = (model or "unknown").strip() or "unknown"
     bucket = by_model.setdefault(
@@ -128,7 +131,10 @@ def _add_model_usage(
     bucket["cache_read"] += int(cache_read)
     bucket["cache_write"] += int(cache_write)
     bucket["reasoning"] += int(reasoning)
-    bucket["total"] += int(inp) + int(out) + int(cache_read) + int(cache_write)
+    delta_total = int(inp) + int(out)
+    if total_includes_cache:
+        delta_total += int(cache_read) + int(cache_write)
+    bucket["total"] += delta_total
 
 
 def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[str, Any]:
@@ -139,7 +145,10 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
 
     clean_harness = (harness or "").strip().lower()
     by_model: dict[str, dict[str, int]] = {}
-    last_codex_totals: dict[str, int] = {}
+    last_codex_totals: dict[str, dict[str, int]] = {}
+    claude_by_id: dict[str, tuple[str, int, int, int, int]] = {}
+    active_codex_model: str | None = None
+    last_seen_codex_cum_total: int | None = None
 
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -152,42 +161,73 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
         if not isinstance(obj, dict):
             continue
 
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+        if obj.get("type") == "turn_context" and isinstance(payload, dict) and payload.get("model"):
+            active_codex_model = str(payload["model"]).strip() or active_codex_model
+            continue
+
         msg = obj.get("message")
         if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
             u = msg["usage"]
-            _add_model_usage(
-                by_model,
-                str(msg.get("model") or obj.get("model") or clean_harness),
-                inp=int(u.get("input_tokens", 0) or 0),
-                out=int(u.get("output_tokens", 0) or 0),
-                cache_read=int(u.get("cache_read_input_tokens", 0) or 0),
-                cache_write=int(u.get("cache_creation_input_tokens", 0) or 0),
-            )
+            model_name = str(msg.get("model") or obj.get("model") or clean_harness)
+            inp_v = int(u.get("input_tokens", 0) or 0)
+            out_v = int(u.get("output_tokens", 0) or 0)
+            cr_v = int(u.get("cache_read_input_tokens", 0) or 0)
+            cw_v = int(u.get("cache_creation_input_tokens", 0) or 0)
+            msg_id = str(msg.get("id") or "").strip()
+            if msg_id:
+                claude_by_id[msg_id] = (model_name, inp_v, out_v, cr_v, cw_v)
+            else:
+                _add_model_usage(
+                    by_model,
+                    model_name,
+                    inp=inp_v,
+                    out=out_v,
+                    cache_read=cr_v,
+                    cache_write=cw_v,
+                    total_includes_cache=True,
+                )
             continue
 
-        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
         info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-        if payload.get("type") == "token_count" and isinstance(info.get("last_token_usage"), dict):
-            u = info["last_token_usage"]
-            model = str(info.get("model") or obj.get("model") or "codex")
-            _add_model_usage(
-                by_model,
-                model,
-                inp=int(u.get("input_tokens", 0) or 0),
-                out=int(u.get("output_tokens", 0) or 0),
-                cache_read=int(u.get("cached_input_tokens", 0) or 0),
-                reasoning=int(u.get("reasoning_output_tokens", 0) or 0),
+        if payload.get("type") == "token_count":
+            tot = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else None
+            last_u = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+            codex_model = str(
+                info.get("model") or payload.get("model") or obj.get("model") or active_codex_model or "codex"
             )
-            continue
-
-        if payload.get("type") == "token_count" and isinstance(info.get("total_token_usage"), dict):
-            tot = info["total_token_usage"]
-            model = str(info.get("model") or obj.get("model") or "codex")
-            last_codex_totals[model] = max(
-                last_codex_totals.get(model, 0),
-                int(tot.get("total_tokens", 0) or 0),
-            )
-            continue
+            if tot is not None:
+                cum_total = int(
+                    tot.get("total_tokens", 0)
+                    or (int(tot.get("input_tokens", 0) or 0) + int(tot.get("output_tokens", 0) or 0))
+                )
+                if last_seen_codex_cum_total is not None and cum_total == last_seen_codex_cum_total:
+                    continue
+                if cum_total > 0:
+                    last_seen_codex_cum_total = cum_total
+                prev_tot = last_codex_totals.get(codex_model) or {"inp": 0, "out": 0, "cr": 0, "reas": 0, "tot": 0}
+                if cum_total >= prev_tot["tot"]:
+                    last_codex_totals[codex_model] = {
+                        "inp": int(tot.get("input_tokens", 0) or 0),
+                        "out": int(tot.get("output_tokens", 0) or 0),
+                        "cr": int(tot.get("cached_input_tokens", 0) or 0),
+                        "reas": int(tot.get("reasoning_output_tokens", 0) or 0),
+                        "tot": cum_total,
+                    }
+            if last_u is not None:
+                # Codex cached_input_tokens & reasoning_output_tokens are subsets of input/output totals.
+                _add_model_usage(
+                    by_model,
+                    codex_model,
+                    inp=int(last_u.get("input_tokens", 0) or 0),
+                    out=int(last_u.get("output_tokens", 0) or 0),
+                    cache_read=int(last_u.get("cached_input_tokens", 0) or 0),
+                    reasoning=int(last_u.get("reasoning_output_tokens", 0) or 0),
+                    total_includes_cache=False,
+                )
+                continue
+            if tot is not None:
+                continue
 
         if isinstance(obj.get("usage"), dict):
             u = obj["usage"]
@@ -199,11 +239,31 @@ def parse_transcript_usage(harness: str, transcript_path: Path | str) -> dict[st
                 cache_read=int(u.get("cache_read", u.get("cache_read_input_tokens", 0)) or 0),
                 cache_write=int(u.get("cache_write", u.get("cache_creation_input_tokens", 0)) or 0),
                 reasoning=int(u.get("reasoning_tokens", u.get("reasoning", 0)) or 0),
+                total_includes_cache=True,
             )
 
-    for model, cumulative in last_codex_totals.items():
+    for model_name, inp_v, out_v, cr_v, cw_v in claude_by_id.values():
+        _add_model_usage(
+            by_model,
+            model_name,
+            inp=inp_v,
+            out=out_v,
+            cache_read=cr_v,
+            cache_write=cw_v,
+            total_includes_cache=True,
+        )
+
+    for model, cum in last_codex_totals.items():
         if model not in by_model:
-            _add_model_usage(by_model, model, inp=cumulative)
+            _add_model_usage(
+                by_model,
+                model,
+                inp=cum["inp"],
+                out=cum["out"],
+                cache_read=cum["cr"],
+                reasoning=cum["reas"],
+                total_includes_cache=False,
+            )
 
     totals = {
         "calls": sum(v["calls"] for v in by_model.values()),
@@ -249,6 +309,93 @@ def _merge_usage(files_usage: list[dict[str, Any]], harness: str, files: list[Pa
     }
 
 
+def _parse_ts(val: str | None) -> float | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _discover_unbound_transcripts(
+    harness: str,
+    cwds: set[str],
+    created_at: str | None,
+    closed_at: str | None,
+    *,
+    claude_dir: Path | str | None = None,
+    codex_dir: Path | str | None = None,
+    used_paths: set[str],
+) -> tuple[str | None, list[Path]]:
+    """Best-effort read-only match by cwd + session time window when harness_session_ref is unbound."""
+    kind = (harness or "").strip().lower()
+    t_start = (_parse_ts(created_at) or 0.0) - 10.0
+    t_end = (_parse_ts(closed_at) or datetime.now(timezone.utc).timestamp()) + 10.0
+
+    if kind == "codex":
+        home = _codex_dir(codex_dir)
+        matches: list[tuple[float, str, Path]] = []
+        for pattern in ("sessions/*/*/*", "archived_sessions"):
+            for p in home.glob(f"{pattern}/rollout-*.jsonl"):
+                if str(p.resolve()) in used_paths:
+                    continue
+                try:
+                    with p.open(encoding="utf-8", errors="replace") as fh:
+                        first_line = fh.readline()
+                    rec = json.loads(first_line)
+                    payload = rec.get("payload") if isinstance(rec, dict) else None
+                    if not isinstance(payload, dict) or rec.get("type") != "session_meta":
+                        continue
+                    pcwd = str(Path(str(payload.get("cwd") or "")).resolve())
+                    ts = _parse_ts(str(payload.get("timestamp") or rec.get("timestamp") or ""))
+                    if pcwd in cwds and ts is not None and t_start <= ts <= t_end:
+                        matches.append((ts, str(payload.get("id") or ""), p))
+                except (OSError, ValueError):
+                    continue
+        if len(matches) == 1:
+            return (matches[0][1] or None), [matches[0][2]]
+        return None, []
+
+    if kind == "claude":
+        base = _claude_dir(claude_dir) / "projects"
+        matches_c: list[tuple[float, str, Path]] = []
+        for cwd_str in cwds:
+            encoded = re.sub(r"[^A-Za-z0-9]", "-", cwd_str)
+            p_dir = base / encoded
+            if not p_dir.is_dir():
+                continue
+            for p in p_dir.glob("*.jsonl"):
+                if str(p.resolve()) in used_paths:
+                    continue
+                try:
+                    with p.open(encoding="utf-8", errors="replace") as fh:
+                        first_ts: float | None = None
+                        for _ in range(5):
+                            ln = fh.readline()
+                            if not ln:
+                                break
+                            rec = json.loads(ln)
+                            if isinstance(rec, dict) and rec.get("timestamp"):
+                                first_ts = _parse_ts(str(rec["timestamp"]))
+                                break
+                    if first_ts is not None and t_start <= first_ts <= t_end:
+                        matches_c.append((first_ts, p.stem, p))
+                except (OSError, ValueError):
+                    continue
+        if len(matches_c) == 1:
+            sid, main_p = matches_c[0][1], matches_c[0][2]
+            extra_dir = main_p.parent / sid
+            extras = sorted(x for x in extra_dir.rglob("*.jsonl") if x.is_file()) if extra_dir.is_dir() else []
+            return sid, [main_p, *extras]
+        return None, []
+
+    return None, []
+
+
 def collect_run_usage(
     store: DocketStore,
     run_id: str,
@@ -259,13 +406,14 @@ def collect_run_usage(
     codex_dir: Path | str | None = None,
     agy_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Auto-discover live transcripts for all sessions in run_id and aggregate usage."""
+    """Auto-discover live transcripts for sessions in run_id and aggregate usage."""
     with store.read_tx() as conn:
+        run_row = conn.execute("SELECT repo_root FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        repo_root_str = str(Path(str(run_row["repo_root"])).resolve()) if (run_row and run_row["repo_root"]) else None
         rows = conn.execute(
             """
             SELECT * FROM sessions
             WHERE harness IS NOT NULL AND harness != ''
-              AND harness_session_ref IS NOT NULL AND harness_session_ref != ''
               AND (
                   (workflow_kind = 'run' AND workflow_id = ?)
                   OR (workflow_kind = 'discuss' AND workflow_id IN (
@@ -280,20 +428,39 @@ def collect_run_usage(
             (run_id, run_id, run_id),
         ).fetchall()
 
+    cwds = {str(store.project_root.resolve())}
+    if repo_root_str:
+        cwds.add(repo_root_str)
+
     sessions_out: list[dict[str, Any]] = []
     seen_refs: set[tuple[str, str]] = set()
+    used_paths: set[str] = set()
     grand_total = 0
 
     for ses in rows:
         harness = str(ses["harness"]).lower()
-        ref = str(ses["harness_session_ref"])
-        key = (harness, ref)
-        if key in seen_refs:
-            continue
-        seen_refs.add(key)
-        files = discover_session_transcripts(
-            harness, ref, claude_dir=claude_dir, codex_dir=codex_dir, agy_dir=agy_dir
-        )
+        ref = str(ses["harness_session_ref"] or "").strip()
+        if ref:
+            key = (harness, ref)
+            if key in seen_refs:
+                continue
+            seen_refs.add(key)
+            files = discover_session_transcripts(
+                harness, ref, claude_dir=claude_dir, codex_dir=codex_dir, agy_dir=agy_dir
+            )
+            reason = "transcript_not_found"
+        else:
+            fallback_ref, files = _discover_unbound_transcripts(
+                harness,
+                cwds,
+                ses["created_at"],
+                ses["closed_at"],
+                claude_dir=claude_dir,
+                codex_dir=codex_dir,
+                used_paths=used_paths,
+            )
+            ref = fallback_ref or ""
+            reason = "unbound_session"
         if not files:
             sessions_out.append(
                 {
@@ -301,23 +468,33 @@ def collect_run_usage(
                     "workflow_kind": ses["workflow_kind"],
                     "role": ses["role"],
                     "harness": harness,
-                    "harness_session_ref": ref,
+                    "harness_session_ref": ref or None,
                     "found": False,
+                    "reason": reason,
                     "total": 0,
                 }
             )
             continue
+        for f in files:
+            used_paths.add(str(f.resolve()))
         parsed = [parse_transcript_usage(harness, f) for f in files]
         merged = _merge_usage(parsed, harness, files)
         grand_total += int(merged["total"])
         if record:
-            record_usage_feedback(merged, run_id=run_id, role=str(ses["role"]), state_dir=state_dir)
+            record_usage_feedback(
+                merged,
+                run_id=run_id,
+                role=str(ses["role"]),
+                session_id=str(ses["session_id"]),
+                harness_session_ref=ref or None,
+                state_dir=state_dir,
+            )
         sessions_out.append(
             {
                 "session_id": ses["session_id"],
                 "workflow_kind": ses["workflow_kind"],
                 "role": ses["role"],
-                "harness_session_ref": ref,
+                "harness_session_ref": ref or None,
                 "found": True,
                 **merged,
             }
@@ -335,6 +512,8 @@ def record_usage_feedback(
     *,
     run_id: str = "",
     role: str = "",
+    session_id: str = "",
+    harness_session_ref: str | None = None,
     state_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     return append_feedback(
@@ -342,6 +521,8 @@ def record_usage_feedback(
             "origin": "usage",
             "run": run_id,
             "role": role,
+            "session_id": session_id,
+            "harness_session_ref": harness_session_ref,
             "harness": usage.get("harness"),
             "transcript": usage.get("transcript"),
             "by_model": usage.get("by_model") or {},
@@ -357,13 +538,24 @@ def sync_skill(
     *,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Dry-run or apply explicit rsync-equivalent copy excluding __pycache__ and *.pyc."""
+    """Dry-run or atomically apply explicit rsync-equivalent copy excluding __pycache__ and *.pyc."""
+    raw_target = Path(target_dir)
+    if raw_target.is_symlink():
+        raise ValidationError("INVALID_SYNC_TARGET", f"Sync target {raw_target} cannot be a symlink.")
     src = Path(source_skill_dir).resolve()
-    dst = Path(target_dir).resolve()
+    dst = raw_target.resolve()
     if not (src / "SKILL.md").is_file() or not (src / "bin" / "docket").is_file():
         raise ValidationError("INVALID_SKILL_SOURCE", f"{src} is missing SKILL.md or bin/docket.")
-    if src == dst:
-        raise ValidationError("INVALID_SYNC_TARGET", "Source and target skill directories match.")
+    if src == dst or src.is_relative_to(dst) or dst.is_relative_to(src):
+        raise ValidationError(
+            "INVALID_SYNC_TARGET",
+            f"Sync target {dst} cannot equal, contain, or be inside source {src}.",
+        )
+    if dst.exists() and not ((dst / "SKILL.md").is_file() and (dst / "bin" / "docket").is_file()):
+        raise ValidationError(
+            "INVALID_SYNC_TARGET",
+            f"Existing target {dst} does not contain SKILL.md and bin/docket; refusing overwrite.",
+        )
 
     files: list[str] = []
     for item in sorted(src.rglob("*")):
@@ -373,17 +565,45 @@ def sync_skill(
             files.append(str(item.relative_to(src)))
 
     if apply:
-        if dst.exists():
-            shutil.rmtree(dst)
-        ensure_private_dir(dst.parent)
-        shutil.copytree(
-            src,
-            dst,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".ruff_cache"),
-        )
-        bin_dst = dst / "bin" / "docket"
-        if bin_dst.is_file():
-            os.chmod(bin_dst, 0o755)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        staging = dst.parent / f".docket-sync-{new_id()}"
+        backup: Path | None = None
+        try:
+            shutil.copytree(
+                src,
+                staging,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".ruff_cache"),
+            )
+            bin_dst = staging / "bin" / "docket"
+            if bin_dst.is_file():
+                os.chmod(bin_dst, 0o755)
+            smoke = subprocess.run(
+                [str(bin_dst), "version", "--json"],
+                cwd=str(staging),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if smoke.returncode != 0:
+                raise ValidationError(
+                    "INVALID_SKILL_SOURCE",
+                    f"Staged skill smoke check failed: {smoke.stderr.strip() or smoke.stdout.strip()}",
+                )
+            if dst.exists():
+                backup = dst.parent / f".docket-sync-bak-{new_id()}"
+                os.replace(dst, backup)
+            os.replace(staging, dst)
+        except BaseException:
+            if backup is not None and backup.exists() and not dst.exists():
+                try:
+                    os.replace(backup, dst)
+                except OSError:
+                    pass
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        else:
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
 
     return {
         "applied": bool(apply),

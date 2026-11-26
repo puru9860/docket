@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 
 from .common import (
     SCHEMA_VERSION,
+    _fsync_dir,
     atomic_write_bytes,
     canonical_json,
     ensure_private_dir,
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS criteria (
     kind TEXT NOT NULL CHECK (kind IN ('feature', 'fix')),
     description TEXT NOT NULL,
     boundary_check TEXT NOT NULL,
+    check_cmd TEXT,
     supersedes_limitation_id TEXT,
     UNIQUE (contract_id, criterion_id)
 );
@@ -236,6 +238,8 @@ CREATE TABLE IF NOT EXISTS questions (
     question_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     milestone_id TEXT REFERENCES milestones(milestone_id),
+    round_id TEXT REFERENCES rounds(round_id),
+    source_revision INTEGER,
     code TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (
         kind IN (
@@ -305,11 +309,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     milestone_id TEXT REFERENCES milestones(milestone_id),
     role TEXT NOT NULL,
     agent_name TEXT NOT NULL,
+    herdr_name TEXT,
     harness TEXT,
     model TEXT,
     pane_id TEXT,
     harness_session_ref TEXT,
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    last_seen_event_id INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'idle', 'retired', 'closed')),
     retired_reason TEXT,
     created_at TEXT NOT NULL,
@@ -320,6 +326,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS spawns (
     spawn_id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,
     run_id TEXT REFERENCES runs(run_id),
     milestone_id TEXT REFERENCES milestones(milestone_id),
     phase TEXT CHECK (phase IS NULL OR phase IN ('plan', 'build', 'review')),
@@ -362,6 +369,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     method TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'started', 'picked_up', 'failed')),
     attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+    last_nudge_at TEXT,
     error_text TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -386,6 +394,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, se
 CREATE INDEX IF NOT EXISTS idx_spawns_batch_status ON spawns(batch_id, status);
 CREATE INDEX IF NOT EXISTS idx_sessions_workflow_status ON sessions(workflow_kind, workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_deliveries_session_status ON deliveries(session_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_esg ON deliveries(event_id, session_id, generation);
 CREATE INDEX IF NOT EXISTS idx_events_workflow_cursor ON events(workflow_kind, workflow_id, event_id);
 """
 
@@ -408,12 +417,12 @@ class DocketStore:
         ensure_private_dir(self.git_objects_dir)
 
     def _connect(self, *, set_wal: bool = False) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=1.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA busy_timeout = 1000")
         conn.execute("PRAGMA foreign_keys = ON")
         if set_wal:
-            conn.execute("PRAGMA journal_mode = WAL")
+            self._begin_with_retry(conn, "PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         return conn
 
@@ -425,33 +434,71 @@ class DocketStore:
                 details={"db_path": str(self.db_path)},
             )
 
-    def init_db(self) -> dict[str, Any]:
-        """Initialize private directories, SQLite WAL schema, and metadata."""
+    def _ensure_column(
+        self, conn: sqlite3.Connection, table: str, column: str, ddl_type: str
+    ) -> None:
+        cols = {
+            str(r["name"])
+            for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        }
+        if column not in cols:
+            conn.execute(f'ALTER TABLE "{table}" ADD COLUMN {column} {ddl_type}')
+
+    def init_db(self, *, authority_mode: str = "planner-proxy") -> dict[str, Any]:
+        """Initialize private directories, SQLite WAL schema, and metadata atomically."""
+        if authority_mode not in {"planner-proxy", "direct-ui", "os-isolated"}:
+            raise StorageError(
+                "INVALID_AUTHORITY_MODE",
+                f"Unknown authority_mode {authority_mode!r}.",
+            )
         self._ensure_dirs()
         conn = self._connect(set_wal=True)
         try:
-            conn.executescript(SCHEMA_SQL)
             self._begin_with_retry(conn, "BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-                ).fetchone()
                 expected = str(SCHEMA_VERSION)
-                if row is None:
-                    conn.execute(
-                        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)",
-                        (expected,),
-                    )
-                    conn.execute(
-                        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('created_at', ?)",
-                        (utc_now(),),
-                    )
-                elif row["value"] != expected:
-                    raise StorageError(
-                        "SCHEMA_VERSION_MISMATCH",
-                        f"Unsupported schema_version {row['value']!r}; expected {expected!r}.",
-                        details={"found": row["value"], "expected": expected},
-                    )
+                meta_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+                ).fetchone()
+                if meta_tbl is not None:
+                    row = conn.execute(
+                        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                    ).fetchone()
+                    if row is not None and row["value"] != expected:
+                        raise StorageError(
+                            "SCHEMA_VERSION_MISMATCH",
+                            f"Unsupported schema_version {row['value']!r}; expected {expected!r}.",
+                            details={"found": row["value"], "expected": expected},
+                        )
+
+                for stmt in SCHEMA_SQL.split(";"):
+                    clean_stmt = stmt.strip()
+                    if clean_stmt:
+                        conn.execute(clean_stmt)
+
+                self._ensure_column(conn, "criteria", "check_cmd", "TEXT")
+                self._ensure_column(conn, "questions", "round_id", "TEXT REFERENCES rounds(round_id)")
+                self._ensure_column(conn, "questions", "source_revision", "INTEGER")
+                self._ensure_column(conn, "sessions", "herdr_name", "TEXT")
+                self._ensure_column(conn, "sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "spawns", "seq", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "deliveries", "last_nudge_at", "TEXT")
+
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+                    (expected,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('created_at', ?)",
+                    (utc_now(),),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('authority_mode', ?)",
+                    (authority_mode,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('conductor_cursor', '0')"
+                )
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:
@@ -471,10 +518,35 @@ class DocketStore:
                 return
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
-                if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
-                    time.sleep(random.uniform(0.004, 0.02))
-                    continue
+                if "locked" in msg or "busy" in msg:
+                    if time.monotonic() < deadline:
+                        time.sleep(random.uniform(0.004, 0.02))
+                        continue
+                    raise StorageError(
+                        "DB_BUSY",
+                        f"SQLite store at {self.db_path} remained busy after lock wait: {exc}",
+                        details={"db_path": str(self.db_path)},
+                    ) from exc
                 raise
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        with self.read_tx() as conn:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO schema_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def project_authority_mode(self) -> str:
+        mode = self.get_meta("authority_mode", "planner-proxy") or "planner-proxy"
+        return mode if mode in {"planner-proxy", "direct-ui", "os-isolated"} else "planner-proxy"
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -540,6 +612,7 @@ class DocketStore:
                     f"Existing blob {digest} failed integrity verification.",
                     details={"digest": digest, "path": str(path)},
                 )
+            _fsync_dir(path.parent)
             return digest
         atomic_write_bytes(path, raw, mode=0o600)
         return digest
@@ -618,15 +691,15 @@ class DocketStore:
             },
         )
 
-    def run_idempotent(
+    def run_idempotent_ex(
         self,
         request_id: str | None,
         command: str,
         caller: str,
         payload: dict[str, Any],
         fn: Callable[[sqlite3.Connection], dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Run a mutating command inside write_tx with caller request_id idempotency."""
+    ) -> tuple[dict[str, Any], bool]:
+        """Run a mutating command inside write_tx with idempotency, returning (result, replayed)."""
         req_id = (request_id or "").strip() or new_id("req")
         payload_sha = sha256_json(payload)
 
@@ -641,7 +714,7 @@ class DocketStore:
                     and existing["caller"] == caller
                     and existing["payload_sha256"] == payload_sha
                 ):
-                    return json.loads(existing["response_json"])
+                    return json.loads(existing["response_json"]), True
                 raise IdempotencyError(
                     "IDEMPOTENCY_CONFLICT",
                     f"request_id {req_id!r} already used for a different command, caller, or payload.",
@@ -663,7 +736,19 @@ class DocketStore:
                 """,
                 (req_id, command, caller, payload_sha, canonical_json(result), utc_now()),
             )
-            return result
+            return result, False
+
+    def run_idempotent(
+        self,
+        request_id: str | None,
+        command: str,
+        caller: str,
+        payload: dict[str, Any],
+        fn: Callable[[sqlite3.Connection], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run a mutating command inside write_tx with caller request_id idempotency."""
+        result, _ = self.run_idempotent_ex(request_id, command, caller, payload, fn)
+        return result
 
     def emit_event(
         self,
