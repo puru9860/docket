@@ -436,8 +436,12 @@ class SolReviewRegressionTests(unittest.TestCase):
 
         with self.store.write_tx() as conn:
             conn.execute(
-                "UPDATE sessions SET agent_name = 'M1-REVIEWER' WHERE session_id = ?",
+                "UPDATE sessions SET agent_name = 'M1-REVIEWER', herdr_name = NULL WHERE session_id = ?",
                 (rep["session_id"],),
+            )
+            conn.execute(
+                "UPDATE milestones SET status = 'submitted' WHERE milestone_id = ?",
+                (f"{rid}:M1",),
             )
             ev_id = self.store.emit_event(conn, "run", rid, "round.submitted", milestone_id=f"{rid}:M1", target_role="reviewer")
 

@@ -205,15 +205,46 @@ class Phase2EvidenceTests(unittest.TestCase):
         self.assertEqual(fg_na["overall"], "not_applicable")
         self.assertEqual(fg_na["checks"][0]["status"], "not_applicable")
 
-        with self.assertRaises(ValidationError) as ctx_fix_na:
+        # Overriding the frozen fix check via --fix-cmds-json is forbidden
+        with self.assertRaises(ValidationError) as ctx_override:
             self.engine.submit_round(
                 "planner",
                 rid,
                 "M01",
-                summary="Try NA gate",
+                summary="Try overriding frozen check",
                 capture_git=True,
                 run_verify=True,
                 fix_check_cmds={"A1": "python3 -c 'import nonexistent_mod_xyz'"},
+            )
+        self.assertEqual(ctx_override.exception.code, "FIX_CMD_OVERRIDE_FORBIDDEN")
+
+        # When the frozen fix criterion itself hits ImportError on baseline, submit fails closed with FIX_GATE_FAILED
+        self.engine.add_milestone("planner", rid, code="M02", title="NA freeze gate")
+        self.engine.draft_contract(
+            "planner",
+            rid,
+            "M02",
+            summary="Import check criterion",
+            criteria=[
+                {
+                    "criterion_id": "A1",
+                    "kind": "fix",
+                    "description": "Imports nonexistent_mod_xyz",
+                    "boundary_check": "python3 -c 'import nonexistent_mod_xyz'",
+                }
+            ],
+            boundary_rows=_clear_rows("app.py"),
+            verify_cmds=["python3 test_app.py"],
+        )
+        self.engine.freeze_contract("planner", rid, "M02", user_instruction="Freeze M02")
+        with self.assertRaises(ValidationError) as ctx_fix_na:
+            self.engine.submit_round(
+                "planner",
+                rid,
+                "M02",
+                summary="Try NA gate on frozen criterion",
+                capture_git=True,
+                run_verify=True,
             )
         self.assertEqual(ctx_fix_na.exception.code, "FIX_GATE_FAILED")
 

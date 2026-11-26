@@ -72,7 +72,11 @@ class FakeHerdr:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
         if args[:2] == ["agent", "get"]:
             name = args[2]
-            if name not in self.agent_sessions and not name.startswith("sol-idle"):
+            if (
+                name not in self.agent_sessions
+                and name not in self.turn_transitions
+                and not name.startswith("sol-idle")
+            ):
                 return subprocess.CompletedProcess(
                     argv,
                     1,
@@ -116,7 +120,13 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(args[-2:], ["-m", "gpt-6.2-sol"])
 
         oc_args = build_launch_args("opencode", "muse-spark", config_dir=self.cfg_dir)
-        self.assertEqual(oc_args, ["--auto", "--model", "muse-spark"])
+        self.assertEqual(oc_args, ["--auto"])
+
+        # Absent alias_quirks defaults to False (does not silently strip --yolo)
+        cfg_empty = self.root / "cfg_empty"
+        set_harness("codex", launch_args=["--yolo"], config_dir=cfg_empty)
+        raw_rc_less = build_launch_args("codex", "gpt-6.2-sol", config_dir=cfg_empty, rc_files=[])
+        self.assertEqual(raw_rc_less, ["--yolo", "-m", "gpt-6.2-sol"])
 
         set_harness(
             "agy",
@@ -165,9 +175,19 @@ class Phase4TransportTests(unittest.TestCase):
         # First create an older event with an unpicked 'sent' delivery whose pane sits idle
         ses_idle = new_id("ses")
         now = utc_now()
+        old_ts = "2020-01-01T00:00:00Z"
         sha_stale = self.store.put_blob("Nudge payload")
         dlv_idle = new_id("dlv")
         with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, title, goal, role_mode, authority_mode, status,
+                    revision, created_at, updated_at
+                ) VALUES ('R99', 'IdleTest', 'Test fallback nudge', '2-role', 'planner-proxy', 'active', 1, ?, ?)
+                """,
+                (now, now),
+            )
             conn.execute(
                 """
                 INSERT INTO sessions (
@@ -185,7 +205,7 @@ class Phase4TransportTests(unittest.TestCase):
                     method, status, attempt, created_at, updated_at
                 ) VALUES (?, ?, ?, 1, ?, 'herdr_prompt', 'sent', 1, ?, ?)
                 """,
-                (dlv_idle, ev_old, ses_idle, sha_stale, now, now),
+                (dlv_idle, ev_old, ses_idle, sha_stale, old_ts, old_ts),
             )
 
         # Then setup one discuss and one spawn session with pane_ids
@@ -359,10 +379,10 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(res["launched"][0]["harness"], "opencode")
         start_call = next(c for c in fake.calls if c[1:3] == ["agent", "start"])
         self.assertIn("--auto", start_call)
-        self.assertIn("--model", start_call)
+        self.assertNotIn("--model", start_call)
         self.assertEqual(len(res["deliveries"]), 1)
-        # Verify rich builder prompt rendered and delivered instead of bare JSON event line
-        self.assertIn("# Builder Task: M01", fake.prompts[0][1])
+        # Verify rich builder prompt rendered cleanly starting with markdown heading
+        self.assertTrue(fake.prompts[0][1].startswith("# Builder Task: M01"))
         self.assertIn("--project", fake.prompts[0][1])
 
         # Verify spawn and discuss prompts include their exact actionable CLI commands
@@ -536,18 +556,19 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(u_claude["total"], 405)
         self.assertEqual(u_claude["by_model"]["claude-opus-5-5"]["cache_read"], 200)
 
-        # Codex JSONL fixture
+        # Codex JSONL fixture (cached_input_tokens is a subset of input_tokens)
         x_log = self.root / "codex.jsonl"
         x_log.write_text(
-            json.dumps(
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}})
+            + "\n"
+            + json.dumps(
                 {
                     "type": "event_msg",
                     "payload": {
                         "type": "token_count",
                         "info": {
-                            "model": "gpt-6.2-sol",
                             "last_token_usage": {
-                                "input_tokens": 300,
+                                "input_tokens": 800,
                                 "output_tokens": 80,
                                 "cached_input_tokens": 500,
                                 "reasoning_output_tokens": 40,
@@ -562,6 +583,7 @@ class Phase4TransportTests(unittest.TestCase):
         u_codex = parse_transcript_usage("codex", x_log)
         self.assertEqual(u_codex["total"], 880)
         self.assertEqual(u_codex["reasoning"], 40)
+        self.assertIn("gpt-6.2-sol", u_codex["by_model"])
 
         # Sync dry-run leaves target absent; apply=True copies with +x bin and 0 __pycache__
         dst_skill = self.root / "installed-docket"
