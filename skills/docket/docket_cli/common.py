@@ -216,7 +216,7 @@ def cleanup_run_workdirs(
                 for child in sorted(chk_dir.iterdir()):
                     if child.is_symlink():
                         continue
-                    if child.name.startswith((".docket-rm-", ".docket-bak-")):
+                    if child.name.startswith((".docket-rm-", ".docket-bak-", ".docket-exp-")):
                         errors.append(
                             f"{child}: leftover temporary directory from interrupted cleanup/export; inspect and remove manually"
                         )

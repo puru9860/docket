@@ -672,29 +672,43 @@ def export_checkout(
             f"Explicit checkout destination {target} cannot be inside Docket's managed work directory.",
         )
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    reserved_explicit = False
-    if not managed_replace:
-        try:
-            os.mkdir(target, mode=0o700)
-            reserved_explicit = True
-        except FileExistsError as exc:
-            raise ValidationError(
-                "DEST_ALREADY_EXISTS",
-                f"Checkout destination {target} already exists; choose a new directory path.",
-            ) from exc
+    def _run_export() -> None:
+        if managed_replace:
+            assert scope is not None
+            with store.read_tx() as conn:
+                run_row = conn.execute(
+                    "SELECT status FROM runs WHERE run_id = ?", (scope,)
+                ).fetchone()
+                if run_row is not None and run_row["status"] != "active":
+                    raise ConflictError(
+                        "RUN_NOT_ACTIVE",
+                        f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
+                    )
 
-    index_path = _work_index_path(store, "exp", scope=scope)
-    env = private_git_env(store, repo_info, index_path)
-    filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
-
-    def _materialize() -> None:
-        nonlocal reserved_explicit
-        staging = target.parent / f".docket-exp-{new_id()}"
-        staging.mkdir(mode=0o700)
-        os.chmod(staging, 0o700)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        reserved_explicit = False
+        index_path: Path | None = None
+        staging: Path | None = None
         backup: Path | None = None
+        published_new = False
         try:
+            if not managed_replace:
+                try:
+                    os.mkdir(target, mode=0o700)
+                    reserved_explicit = True
+                except FileExistsError as exc:
+                    raise ValidationError(
+                        "DEST_ALREADY_EXISTS",
+                        f"Checkout destination {target} already exists; choose a new directory path.",
+                    ) from exc
+
+            index_path = _work_index_path(store, "exp", scope=scope)
+            env = private_git_env(store, repo_info, index_path)
+            filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
+
+            staging = target.parent / f".docket-exp-{new_id()}"
+            staging.mkdir(mode=0o700)
+            os.chmod(staging, 0o700)
             r_read = _run_git(repo_path, "read-tree", tree_sha, env=env, extra_config=filter_args)
             if r_read.returncode != 0:
                 raise StorageError(
@@ -728,15 +742,6 @@ def export_checkout(
 
             if managed_replace:
                 assert scope is not None
-                with store.read_tx() as conn:
-                    run_row = conn.execute(
-                        "SELECT status FROM runs WHERE run_id = ?", (scope,)
-                    ).fetchone()
-                    if run_row is not None and run_row["status"] != "active":
-                        raise ConflictError(
-                            "RUN_NOT_ACTIVE",
-                            f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
-                        )
                 owner_nonce = secrets.token_hex(16)
                 marker_path = staging / CHECKOUT_NONCE_RELPATH
                 if marker_path.parent.is_symlink() or (marker_path.parent.exists() and not marker_path.parent.is_dir()):
@@ -803,6 +808,7 @@ def export_checkout(
                         )
                     backup = cand_bak
                 os.replace(staging, target)
+                published_new = True
                 st = os.lstat(target)
                 store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha, owner_nonce)
             else:
@@ -817,7 +823,17 @@ def export_checkout(
                         ) from exc
                     raise
         except BaseException:
-            if backup is not None and backup.exists() and not target.exists():
+            if published_new:
+                failed_pub = target.parent / f".docket-exp-failed-{new_id()}"
+                try:
+                    if target.is_dir() and not target.is_symlink():
+                        os.replace(target, failed_pub)
+                    if backup is not None and backup.exists() and not target.exists():
+                        os.replace(backup, target)
+                except OSError:
+                    pass
+                shutil.rmtree(failed_pub, ignore_errors=True)
+            elif backup is not None and backup.exists() and not target.exists():
                 try:
                     os.replace(backup, target)
                 except OSError:
@@ -827,19 +843,20 @@ def export_checkout(
                     target.rmdir()
                 except OSError:
                     pass
-            shutil.rmtree(staging, ignore_errors=True)
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
             raise
         else:
             if backup is not None and backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            if index_path is not None:
+                index_path.unlink(missing_ok=True)
 
-    try:
-        if managed_replace and scope:
-            with run_workdir_lock(store.data_root, scope):
-                _materialize()
-        else:
-            _materialize()
-    finally:
-        index_path.unlink(missing_ok=True)
+    if managed_replace and scope:
+        with run_workdir_lock(store.data_root, scope):
+            _run_export()
+    else:
+        _run_export()
 
     return target

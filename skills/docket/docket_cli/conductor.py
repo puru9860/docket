@@ -124,7 +124,7 @@ class Conductor:
                     return candidate
         return self.store.project_root
 
-    def ensure_session_pane(self, ses: sqlite3.Row) -> dict[str, Any]:
+    def ensure_session_pane(self, ses: sqlite3.Row, *, on_progress: Any = None) -> dict[str, Any]:
         """Split/reuse a visible Herdr pane, start interactive agent, and register hook routing."""
         session_id = str(ses["session_id"])
         generation = int(ses["generation"])
@@ -187,6 +187,7 @@ class Conductor:
             pane_id = str(fresh_ses["pane_id"] or "").strip()
 
         shares_planner = ses["role"] == "planner"
+        split_key = f"docket_split_pane:{session_id}:{generation}"
         try:
             existing_info: dict[str, Any] = {}
             if pane_id:
@@ -233,7 +234,6 @@ class Conductor:
                     except HerdrError:
                         pass
 
-            split_this_call = False
             if not pane_id:
                 anchor_pane = self._find_or_create_anchor_pane()
                 bin_dir = str(_DOCKET_BIN.parent)
@@ -257,6 +257,8 @@ class Conductor:
                 if os.environ.get("PYTHONPYCACHEPREFIX", "").strip():
                     pane_env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"].strip()
 
+                if on_progress is not None:
+                    on_progress()
                 if not self._refresh_launch_lease(lease_key, claim_id, ttl=360.0):
                     return {
                         "session_id": session_id,
@@ -277,8 +279,9 @@ class Conductor:
                 pane_id = str((pane_obj or {}).get("pane_id") or "")
                 if not pane_id:
                     raise HerdrError("HERDR_SPLIT_FAILED", f"split_pane returned no pane_id for {session_id!r}.")
-                # Persist pane_id immediately so retries never split duplicate panes, fenced by lease ownership.
+                # Persist pane_id immediately so retries never split duplicate panes, fenced by lease & empty pane.
                 lease_ok = True
+                concurrent_bound = False
                 with self.store.write_tx() as conn:
                     if not self._lease_holder_matches(conn, lease_key, claim_id):
                         lease_ok = False
@@ -287,12 +290,31 @@ class Conductor:
                         upd_pane = conn.execute(
                             """
                             UPDATE sessions SET pane_id = ?, updated_at = ?
-                            WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                            WHERE session_id = ? AND generation = ?
+                              AND status NOT IN ('retired', 'closed')
+                              AND (pane_id IS NULL OR pane_id = '')
                             """,
                             (pane_id, utc_now(), session_id, generation),
                         )
                         upd_rowcount = upd_pane.rowcount
-                        split_this_call = True
+                        if upd_rowcount > 0:
+                            conn.execute(
+                                """
+                                INSERT INTO schema_meta (key, value) VALUES (?, ?)
+                                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                                """,
+                                (split_key, pane_id),
+                            )
+                        else:
+                            ses_after = conn.execute(
+                                "SELECT status, pane_id FROM sessions WHERE session_id = ? AND generation = ?",
+                                (session_id, generation),
+                            ).fetchone()
+                            concurrent_bound = (
+                                ses_after is not None
+                                and ses_after["status"] not in {"retired", "closed"}
+                                and bool(str(ses_after["pane_id"] or "").strip())
+                            )
                 if not lease_ok or upd_rowcount == 0:
                     try:
                         self.herdr.close_pane(pane_id)
@@ -305,8 +327,16 @@ class Conductor:
                         "harness": harness,
                         "model": model,
                         "ready": False,
-                        "deferred": not lease_ok,
-                        "error": "launch lease lost during split" if not lease_ok else "session retired or closed during split",
+                        "deferred": (not lease_ok) or concurrent_bound,
+                        "error": (
+                            "launch lease lost during split"
+                            if not lease_ok
+                            else (
+                                "session bound concurrently during split"
+                                if concurrent_bound
+                                else "session retired or closed during split"
+                            )
+                        ),
                     }
 
             if not existing_info:
@@ -318,6 +348,7 @@ class Conductor:
                 except HerdrError:
                     existing_info = {}
 
+            is_docket_split = bool(pane_id) and (self.store.get_meta(split_key) == pane_id)
             if existing_info:
                 cur_status = _agent_status_str(existing_info)
                 if cur_status == "blocked":
@@ -339,7 +370,7 @@ class Conductor:
                         "ready": False,
                         "error": "agent is blocked waiting for interactive confirmation",
                     }
-            elif shares_planner and not split_this_call:
+            elif shares_planner and not is_docket_split:
                 return {
                     "session_id": session_id,
                     "agent_name": agent_name,
@@ -351,6 +382,8 @@ class Conductor:
                 }
             else:
                 launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
+                if on_progress is not None:
+                    on_progress()
                 if not self._refresh_launch_lease(lease_key, claim_id, ttl=360.0):
                     return {
                         "session_id": session_id,
@@ -364,6 +397,8 @@ class Conductor:
                     }
                 try:
                     self.herdr.start_agent(herdr_name, harness, pane_id, launch_args=launch_args)
+                    if on_progress is not None:
+                        on_progress()
                 except HerdrError as exc:
                     if exc.code != "agent_not_ready":
                         raise
@@ -408,12 +443,13 @@ class Conductor:
 
             now = utc_now()
             lease_lost = False
+            rebound = False
             with self.store.write_tx() as conn:
                 if not self._lease_holder_matches(conn, lease_key, claim_id):
                     lease_lost = True
                 else:
                     ses_cur = conn.execute(
-                        "SELECT status, generation FROM sessions WHERE session_id = ?", (session_id,)
+                        "SELECT status, generation, pane_id FROM sessions WHERE session_id = ?", (session_id,)
                     ).fetchone()
                     if ses_cur is None or ses_cur["status"] in {"retired", "closed"} or int(ses_cur["generation"]) != generation:
                         return {
@@ -425,17 +461,21 @@ class Conductor:
                             "ready": False,
                             "error": "session retired or closed during launch",
                         }
-                    conn.execute(
+                    upd_act = conn.execute(
                         """
                         UPDATE sessions
                         SET pane_id = ?, herdr_name = COALESCE(herdr_name, ?),
                             harness_session_ref = COALESCE(?, harness_session_ref),
                             status = 'active', updated_at = ?
-                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                        WHERE session_id = ? AND generation = ?
+                          AND status NOT IN ('retired', 'closed')
+                          AND (pane_id IS NULL OR pane_id = ?)
                         """,
-                        (pane_id, herdr_name, harness_ref, now, session_id, generation),
+                        (pane_id, herdr_name, harness_ref, now, session_id, generation, pane_id),
                     )
-            if lease_lost:
+                    if upd_act.rowcount == 0:
+                        rebound = True
+            if lease_lost or rebound:
                 return {
                     "session_id": session_id,
                     "agent_name": agent_name,
@@ -444,7 +484,7 @@ class Conductor:
                     "model": model,
                     "ready": False,
                     "deferred": True,
-                    "error": "launch lease lost before activation",
+                    "error": "launch lease lost before activation" if lease_lost else "session rebound concurrently during launch",
                 }
 
             register_session_hook(
@@ -879,17 +919,34 @@ class Conductor:
                     if now_wall >= float(r_state.get("next_retry_at", 0.0)):
                         ok_l, panes_set = _ensure_live_panes()
                         if ok_l and pid not in panes_set:
+                            reconciled = False
                             with self.store.write_tx() as conn:
-                                if _pane_still_reapable(conn, pid):
-                                    conn.execute(
-                                        """
-                                        UPDATE sessions SET pane_id = NULL, updated_at = ?
-                                        WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
-                                        """,
-                                        (utc_now(), pid),
-                                    )
-                                conn.execute("DELETE FROM schema_meta WHERE key = ?", (meta_key,))
-                            continue
+                                cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
+                                cur_obj: dict[str, Any] = {}
+                                if cur_row is not None:
+                                    try:
+                                        p_obj = json.loads(str(cur_row["value"]))
+                                        if isinstance(p_obj, dict):
+                                            cur_obj = p_obj
+                                    except ValueError:
+                                        cur_obj = {}
+                                now_rc = time.time()
+                                if (
+                                    int(cur_obj.get("attempts", 0)) == att_so_far
+                                    and float(cur_obj.get("claim_expires_at", 0.0)) <= now_rc
+                                ):
+                                    if _pane_still_reapable(conn, pid):
+                                        conn.execute(
+                                            """
+                                            UPDATE sessions SET pane_id = NULL, updated_at = ?
+                                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                                            """,
+                                            (utc_now(), pid),
+                                        )
+                                    conn.execute("DELETE FROM schema_meta WHERE key = ?", (meta_key,))
+                                    reconciled = True
+                            if reconciled:
+                                continue
                         with self.store.write_tx() as conn:
                             cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
                             if cur_row is not None:
@@ -897,7 +954,11 @@ class Conductor:
                                     cur_obj = json.loads(str(cur_row["value"]))
                                 except ValueError:
                                     cur_obj = {}
-                                if isinstance(cur_obj, dict) and int(cur_obj.get("attempts", 0)) >= self.max_nudge_attempts:
+                                if (
+                                    isinstance(cur_obj, dict)
+                                    and int(cur_obj.get("attempts", 0)) == att_so_far
+                                    and float(cur_obj.get("claim_expires_at", 0.0)) <= time.time()
+                                ):
                                     cur_obj["next_retry_at"] = time.time() + max(self.nudge_backoff_s, 1.0)
                                     conn.execute("UPDATE schema_meta SET value = ? WHERE key = ?", (json.dumps(cur_obj), meta_key))
                     reap_blocked.append(
@@ -1005,7 +1066,14 @@ class Conductor:
                             )
             if clear_pane:
                 with self.store.write_tx() as conn:
-                    if _pane_still_reapable(conn, pid):
+                    cur_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (meta_key,)).fetchone()
+                    cur_holder = ""
+                    if cur_row is not None:
+                        try:
+                            cur_holder = str(json.loads(str(cur_row["value"])).get("claim_holder") or "")
+                        except ValueError:
+                            cur_holder = ""
+                    if cur_holder == reap_claim and _pane_still_reapable(conn, pid):
                         conn.execute(
                             """
                             UPDATE sessions SET pane_id = NULL, updated_at = ?
@@ -1357,7 +1425,7 @@ class Conductor:
 
             prev_method = str(row["method"] or "")
             fail_method = "launch_pending"
-            if prev_method in {"stop_hook", "launch_pending"}:
+            if prev_method == "stop_hook":
                 payload_text = self._build_event_prompt(ev_obj, ses_full)
                 new_payload_sha = self.store.put_blob(payload_text)
             else:
@@ -1396,9 +1464,20 @@ class Conductor:
             if c_upd.rowcount == 0:
                 continue
 
+            def _touch_delivery() -> None:
+                t_iso = utc_now()
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE deliveries SET last_nudge_at = ?, updated_at = ?
+                        WHERE delivery_id = ? AND attempt = ? AND status = 'pending'
+                        """,
+                        (t_iso, t_iso, dlv_id, new_attempt),
+                    )
+
             if needs_relaunch:
                 try:
-                    l_res = self.ensure_session_pane(ses_full)
+                    l_res = self.ensure_session_pane(ses_full, on_progress=_touch_delivery)
                 except HerdrError as exc:
                     err_msg = f"[{exc.code}] {exc.message}"
                     with self.store.write_tx() as conn:
@@ -1451,13 +1530,15 @@ class Conductor:
                     blocked_out.append(l_res)
                     continue
                 with self.store.write_tx() as conn:
-                    conn.execute(
+                    c_ref = conn.execute(
                         """
                         UPDATE deliveries SET last_nudge_at = ?, updated_at = ?
                         WHERE delivery_id = ? AND attempt = ? AND status = 'pending'
                         """,
                         (utc_now(), utc_now(), dlv_id, new_attempt),
                     )
+                if c_ref.rowcount == 0:
+                    continue
                 pane_id = str(l_res.get("pane_id") or pane_id).strip()
                 info = {}
                 for cand in ([herdr_name, pane_id] if pane_id and pane_id != herdr_name else [herdr_name]):
@@ -1485,6 +1566,18 @@ class Conductor:
                             ("agent busy after relaunch", now_busy, now_busy, dlv_id, new_attempt),
                         )
                     continue
+
+            send_ts = utc_now()
+            with self.store.write_tx() as conn:
+                c_send = conn.execute(
+                    """
+                    UPDATE deliveries SET last_nudge_at = ?, updated_at = ?
+                    WHERE delivery_id = ? AND attempt = ? AND status = 'pending'
+                    """,
+                    (send_ts, send_ts, dlv_id, new_attempt),
+                )
+            if c_send.rowcount == 0:
+                continue
 
             try:
                 self.herdr.prompt_agent(active_target, payload_text, wait_working=True, timeout_ms=2000)
