@@ -257,6 +257,107 @@ def _active_session_info(
         }
 
 
+def event_is_actionable(
+    conn: sqlite3.Connection, ev: dict[str, Any], ses: sqlite3.Row
+) -> bool:
+    """Return True iff ev is still valid and actionable for ses's workflow/phase/generation."""
+    kind = str(ev["workflow_kind"])
+    wid = str(ev["workflow_id"])
+    ev_type = str(ev["event_type"])
+    raw_payload = ev.get("payload")
+    if isinstance(raw_payload, dict):
+        payload_obj = raw_payload
+    else:
+        try:
+            parsed = json.loads(str(ev.get("payload_json") or "{}"))
+            payload_obj = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            payload_obj = {}
+
+    if kind == "run":
+        r = conn.execute("SELECT status, repo_root FROM runs WHERE run_id = ?", (wid,)).fetchone()
+        if r is None or r["status"] != "active":
+            return False
+        explicit_sid = payload_obj.get("session_id")
+        if explicit_sid and str(explicit_sid) != str(ses["session_id"]):
+            return False
+        ms_id = ev.get("milestone_id")
+        if ses["role"] != "planner" and ses["milestone_id"] and ms_id and str(ses["milestone_id"]) != str(ms_id):
+            return False
+        if ms_id:
+            m = conn.execute(
+                "SELECT status, baseline_tree, active_contract_id FROM milestones WHERE milestone_id = ?",
+                (ms_id,),
+            ).fetchone()
+            if m is None or m["status"] == "cancelled":
+                return False
+            m_st = str(m["status"])
+            if m_st == "approved":
+                return ev_type == "round.approved" and ses["role"] == "planner"
+            has_ready_baseline = (not r["repo_root"]) or (m["baseline_tree"] is not None)
+            if ev_type == "contract.frozen":
+                return m_st in {"building", "changes_requested"} and has_ready_baseline
+            if ev_type == "contract.amended":
+                if ses["role"] == "builder":
+                    return m_st in {"building", "changes_requested"} and has_ready_baseline
+                return m_st in {"building", "changes_requested"}
+            if ev_type == "milestone.handed_off":
+                if ses["role"] == "reviewer":
+                    return m_st in {"submitted", "critique"}
+                if ses["role"] == "builder":
+                    return m_st in {"building", "changes_requested"} and has_ready_baseline
+                return False
+            if ev_type == "round.changes_requested" and m_st != "changes_requested":
+                return False
+            if ev_type == "round.submitted" and m_st != "submitted":
+                return False
+            if ev_type in {"contract.critique_required", "contract.critique_overridden"}:
+                if m_st != "critique":
+                    return False
+                ev_cid = payload_obj.get("contract_id")
+                if ev_cid and ev_cid != m["active_contract_id"]:
+                    return False
+        return True
+    if kind == "discuss":
+        c = conn.execute(
+            "SELECT status, floor_holder FROM conversations WHERE conversation_id = ?", (wid,)
+        ).fetchone()
+        if c is None or c["status"] != "open":
+            return False
+        if ev_type in {"discuss.created", "discuss.message_posted"} and c["floor_holder"] != ses["agent_name"]:
+            return False
+        return True
+    if kind == "spawn":
+        if ev.get("target_role") == "planner" or ev_type in {"spawn.worker_done", "spawn.batch_done"}:
+            return ses["role"] == "planner"
+        sp = conn.execute(
+            "SELECT status, spawn_id FROM spawns WHERE session_id = ?", (ses["session_id"],)
+        ).fetchone()
+        if sp is not None:
+            if sp["status"] != "running":
+                return False
+            if payload_obj.get("spawn_id") and str(payload_obj["spawn_id"]) != str(sp["spawn_id"]):
+                return False
+        return True
+    return False
+
+
+def _session_targets_event(
+    conn: sqlite3.Connection,
+    eff_kind: str,
+    eff_id: str,
+    t_role: str | None,
+    eligible_targets: set[str],
+    ses_row: sqlite3.Row,
+) -> bool:
+    if t_role is None or t_role in eligible_targets:
+        return True
+    if eff_kind == "run" and t_role == "human" and ses_row["role"] == "planner":
+        r = conn.execute("SELECT authority_mode FROM runs WHERE run_id = ?", (eff_id,)).fetchone()
+        return r is not None and r["authority_mode"] == "planner-proxy"
+    return False
+
+
 def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
     """Return True if the session has an eligible active event with no sent/started/picked_up receipt."""
     db_file = project_root / ".docket" / "v2" / "state.db"
@@ -272,30 +373,61 @@ def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
         eff_kind, eff_id, eligible_targets, is_active = _session_workflow(conn, ses_row)
         if not is_active:
             return False
-        clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
-        params: list[Any] = [int(ses_row["last_seen_event_id"] or 0), eff_kind, eff_id]
-        if eff_kind == "run" and ses_row["milestone_id"]:
-            clauses.append("milestone_id = ?")
-            params.append(str(ses_row["milestone_id"]))
-        ev_rows = conn.execute(
-            f"SELECT event_id, target_role FROM events WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 50",
-            params,
-        ).fetchall()
         ses_gen = int(ses_row["generation"])
-        for row in ev_rows:
-            t_role = row["target_role"]
-            if t_role is not None and t_role not in eligible_targets:
-                continue
-            dlv = conn.execute(
-                """
-                SELECT status FROM deliveries
-                WHERE event_id = ? AND session_id = ? AND generation = ?
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (int(row["event_id"]), session_id, ses_gen),
-            ).fetchone()
-            if dlv is None or dlv["status"] not in {"sent", "started", "picked_up"}:
-                return True
+        after_cursor = int(ses_row["last_seen_event_id"] or 0)
+        is_run_planner = eff_kind == "run" and ses_row["role"] == "planner"
+        while True:
+            if is_run_planner:
+                ev_rows = conn.execute(
+                    """
+                    SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type,
+                           target_role, payload_json
+                    FROM events
+                    WHERE event_id > ?
+                      AND (
+                        (workflow_kind = 'run' AND workflow_id = ?)
+                        OR (workflow_kind = 'spawn' AND target_role = 'planner'
+                            AND workflow_id IN (SELECT DISTINCT batch_id FROM spawns WHERE run_id = ?))
+                      )
+                    ORDER BY event_id ASC LIMIT 100
+                    """,
+                    (after_cursor, eff_id, eff_id),
+                ).fetchall()
+            else:
+                clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
+                params: list[Any] = [after_cursor, eff_kind, eff_id]
+                if eff_kind == "run" and ses_row["milestone_id"]:
+                    clauses.append("milestone_id = ?")
+                    params.append(str(ses_row["milestone_id"]))
+                ev_rows = conn.execute(
+                    f"""
+                    SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type,
+                           target_role, payload_json
+                    FROM events WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 100
+                    """,
+                    params,
+                ).fetchall()
+            if not ev_rows:
+                break
+            after_cursor = int(ev_rows[-1]["event_id"])
+            for row in ev_rows:
+                t_role = row["target_role"]
+                if not _session_targets_event(conn, eff_kind, eff_id, t_role, eligible_targets, ses_row):
+                    continue
+                if not event_is_actionable(conn, dict(row), ses_row):
+                    continue
+                dlv = conn.execute(
+                    """
+                    SELECT status FROM deliveries
+                    WHERE event_id = ? AND session_id = ? AND generation = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (int(row["event_id"]), session_id, ses_gen),
+                ).fetchone()
+                if dlv is None or dlv["status"] not in {"sent", "started", "picked_up"}:
+                    return True
+            if len(ev_rows) < 100:
+                break
     return False
 
 
@@ -459,67 +591,96 @@ def watch_for_wake(
                 if not is_active:
                     return 0, {"wake": False, "exit_code": 0, "reason": "workflow_inactive"}
 
-            clauses = ["event_id > ?"]
-            params: list[Any] = [cursor]
-            if eff_kind is not None:
-                clauses.append("workflow_kind = ?")
-                params.append(eff_kind)
-            if eff_id is not None:
-                clauses.append("workflow_id = ?")
-                params.append(eff_id)
-            if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"]:
-                clauses.append("milestone_id = ?")
-                params.append(str(ses_row["milestone_id"]))
-            if ses_row is not None and cursor == 0 and int(ses_row["last_seen_event_id"] or 0) > 0:
-                params[0] = int(ses_row["last_seen_event_id"])
-            sql = (
-                "SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type, "
-                "target_role, payload_json, created_at FROM events "
-                f"WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 50"
-            )
-            ev_rows = conn.execute(sql, params).fetchall()
+            page_cursor = cursor
+            if ses_row is not None and page_cursor == 0 and int(ses_row["last_seen_event_id"] or 0) > 0:
+                page_cursor = int(ses_row["last_seen_event_id"])
 
             matched_ev: dict[str, Any] | None = None
             existing_dlv_id: str | None = None
             ses_gen = int(ses_row["generation"]) if ses_row is not None else 1
+            is_run_planner = ses_row is not None and eff_kind == "run" and ses_row["role"] == "planner"
 
-            for row in ev_rows:
-                ev_id = int(row["event_id"])
-                cursor = max(cursor, ev_id)
-                t_role = row["target_role"]
-                if session_id is not None and eligible_targets is not None:
-                    if t_role is not None and t_role not in eligible_targets:
-                        continue
-                    dlv = conn.execute(
+            while True:
+                if is_run_planner:
+                    ev_rows = conn.execute(
                         """
-                        SELECT delivery_id, status FROM deliveries
-                        WHERE event_id = ? AND session_id = ? AND generation = ?
-                        ORDER BY created_at DESC LIMIT 1
+                        SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type,
+                               target_role, payload_json, created_at
+                        FROM events
+                        WHERE event_id > ?
+                          AND (
+                            (workflow_kind = 'run' AND workflow_id = ?)
+                            OR (workflow_kind = 'spawn' AND target_role = 'planner'
+                                AND workflow_id IN (SELECT DISTINCT batch_id FROM spawns WHERE run_id = ?))
+                          )
+                        ORDER BY event_id ASC LIMIT 100
                         """,
-                        (ev_id, session_id, ses_gen),
-                    ).fetchone()
-                    consumed = {"sent", "started", "picked_up"} if skip_sent else {"started", "picked_up"}
-                    if dlv is not None and dlv["status"] in consumed:
-                        continue
-                    if dlv is not None:
-                        existing_dlv_id = str(dlv["delivery_id"])
+                        (page_cursor, eff_id, eff_id),
+                    ).fetchall()
                 else:
-                    if not _workflow_is_active(conn, str(row["workflow_kind"]), str(row["workflow_id"])):
-                        continue
-                    if target_role is not None and t_role != target_role:
-                        continue
+                    clauses = ["event_id > ?"]
+                    params: list[Any] = [page_cursor]
+                    if eff_kind is not None:
+                        clauses.append("workflow_kind = ?")
+                        params.append(eff_kind)
+                    if eff_id is not None:
+                        clauses.append("workflow_id = ?")
+                        params.append(eff_id)
+                    if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"]:
+                        clauses.append("milestone_id = ?")
+                        params.append(str(ses_row["milestone_id"]))
+                    sql = (
+                        "SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type, "
+                        "target_role, payload_json, created_at FROM events "
+                        f"WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT 100"
+                    )
+                    ev_rows = conn.execute(sql, params).fetchall()
 
-                matched_ev = {
-                    "event_id": ev_id,
-                    "workflow_kind": row["workflow_kind"],
-                    "workflow_id": row["workflow_id"],
-                    "milestone_id": row["milestone_id"],
-                    "event_type": row["event_type"],
-                    "target_role": t_role,
-                    "payload": json.loads(row["payload_json"]),
-                    "created_at": row["created_at"],
-                }
-                break
+                if not ev_rows:
+                    break
+                page_cursor = int(ev_rows[-1]["event_id"])
+
+                for row in ev_rows:
+                    ev_id = int(row["event_id"])
+                    cursor = max(cursor, ev_id)
+                    t_role = row["target_role"]
+                    if session_id is not None and ses_row is not None and eligible_targets is not None and eff_kind is not None and eff_id is not None:
+                        if not _session_targets_event(conn, eff_kind, eff_id, t_role, eligible_targets, ses_row):
+                            continue
+                        if not event_is_actionable(conn, dict(row), ses_row):
+                            continue
+                        dlv = conn.execute(
+                            """
+                            SELECT delivery_id, status FROM deliveries
+                            WHERE event_id = ? AND session_id = ? AND generation = ?
+                            ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (ev_id, session_id, ses_gen),
+                        ).fetchone()
+                        consumed = {"sent", "started", "picked_up"} if skip_sent else {"started", "picked_up"}
+                        if dlv is not None and dlv["status"] in consumed:
+                            continue
+                        if dlv is not None:
+                            existing_dlv_id = str(dlv["delivery_id"])
+                    else:
+                        if not _workflow_is_active(conn, str(row["workflow_kind"]), str(row["workflow_id"])):
+                            continue
+                        if target_role is not None and t_role != target_role:
+                            continue
+
+                    matched_ev = {
+                        "event_id": ev_id,
+                        "workflow_kind": row["workflow_kind"],
+                        "workflow_id": row["workflow_id"],
+                        "milestone_id": row["milestone_id"],
+                        "event_type": row["event_type"],
+                        "target_role": t_role,
+                        "payload": json.loads(row["payload_json"]),
+                        "created_at": row["created_at"],
+                    }
+                    break
+                if matched_ev is not None or len(ev_rows) < 100:
+                    break
 
         if matched_ev is not None:
             dlv_id = existing_dlv_id
@@ -547,6 +708,16 @@ def watch_for_wake(
                             (matched_ev["event_id"], session_id, ses_gen),
                         ).fetchone()
                         dlv_id = str(row_d["delivery_id"]) if row_d is not None else new_dlv_id
+                else:
+                    with store.write_tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE deliveries
+                            SET status = 'sent', updated_at = ?
+                            WHERE delivery_id = ? AND status IN ('pending', 'failed')
+                            """,
+                            (now, dlv_id),
+                        )
             ack_hint = (
                 f" | ack: docket ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
                 if (session_id and dlv_id)

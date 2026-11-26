@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .common import atomic_write_bytes, canonical_json, ensure_private_dir, utc_now
+from .common import atomic_write_bytes, ensure_private_dir, utc_now
 from .errors import ValidationError
 
 _TAG_RE = re.compile(r"\[tag:([A-Za-z0-9_.-]+)\]")
@@ -117,7 +117,10 @@ def record_decision_feedback(
         records.append(append_feedback(rec, state_dir=state_dir))
 
     if verdict == "approve":
-        cls_outcome = "clean_pass" if round_num == 0 else "corrected_pass"
+        if decision_result.get("approved_via_waiver"):
+            cls_outcome = "waived_pass"
+        else:
+            cls_outcome = "clean_pass" if round_num == 0 else "corrected_pass"
         records.append(
             append_feedback(
                 {
@@ -187,6 +190,7 @@ def model_scorecards(*, state_dir: Path | str | None = None) -> dict[str, dict[s
                 "v2_records": 0,
                 "clean_passes": 0,
                 "corrected_passes": 0,
+                "waived_passes": 0,
                 "round_rejections": 0,
                 "model_gap_defects": 0,
                 "plan_gap_notes": 0,
@@ -226,6 +230,8 @@ def model_scorecards(*, state_dir: Path | str | None = None) -> dict[str, dict[s
             c["clean_passes"] += 1
         elif cls == "corrected_pass":
             c["corrected_passes"] += 1
+        elif cls == "waived_pass":
+            c["waived_passes"] += 1
         elif cls == "round_rejected":
             c["round_rejections"] += 1
 

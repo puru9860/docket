@@ -593,6 +593,121 @@ class DocketEngine:
             return True
         return False
 
+    def _retire_limitation_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        caller: str,
+        limitation_id: str,
+        *,
+        reason: str,
+        user_instruction: str | None = None,
+        now: str | None = None,
+    ) -> tuple[int, int]:
+        meta_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'authority_mode'"
+        ).fetchone()
+        proj_mode = str(meta_row["value"]) if meta_row is not None else "planner-proxy"
+        authorize(
+            caller,
+            "limitation.retire",
+            authority_mode=proj_mode,
+            user_instruction=user_instruction,
+        )
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            raise ValidationError("INVALID_LIMITATION", "Retirement reason must be non-empty.")
+        row = conn.execute(
+            "SELECT * FROM accepted_limitations WHERE limitation_id = ?",
+            (limitation_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("LIMITATION_NOT_FOUND", f"Limitation {limitation_id!r} not found.")
+        if row["status"] != "active":
+            raise ConflictError("LIMITATION_ALREADY_RETIRED", f"Limitation {limitation_id!r} is already retired.")
+        ts = now or utc_now()
+        new_rev = int(row["revision"]) + 1
+        conn.execute(
+            """
+            UPDATE accepted_limitations
+            SET status = 'retired', retired_by = ?, retired_reason = ?,
+                retired_at = ?, revision = ?
+            WHERE limitation_id = ?
+            """,
+            (caller, clean_reason, ts, new_rev, limitation_id),
+        )
+        event_id = self.store.emit_event(
+            conn,
+            "limitation",
+            limitation_id,
+            "limitation.retired",
+            payload={"limitation_id": limitation_id, "reason": clean_reason},
+        )
+        return new_rev, event_id
+
+    def _apply_changes_requested_or_escalate(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        ms_row: sqlite3.Row,
+        rnd: sqlite3.Row | None,
+        corr_rounds: int,
+        max_corr: int,
+        now: str,
+        *,
+        count_round: bool = True,
+    ) -> tuple[str, str | None, int]:
+        if rnd is not None:
+            conn.execute(
+                "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
+                (rnd["round_id"],),
+            )
+        if not count_round:
+            return "changes_requested", None, corr_rounds
+        if corr_rounds >= max_corr:
+            esc_code = self._next_question_code(conn, run_id)
+            esc_id = new_id("qst")
+            conn.execute(
+                """
+                INSERT INTO questions (
+                    question_id, run_id, milestone_id, finding_id, round_id,
+                    source_revision, code, kind, prompt, options_json,
+                    status, created_at
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'round_cap_escalation', ?, ?, 'open', ?)
+                """,
+                (
+                    esc_id,
+                    run_id,
+                    ms_row["milestone_id"],
+                    rnd["round_id"] if rnd is not None else None,
+                    int(ms_row["revision"]),
+                    esc_code,
+                    f"Milestone {ms_row['code']} hit correction_rounds={corr_rounds}/{max_corr}. Grant 1 extra round, accept as-is, or cancel?",
+                    canonical_json(["grant_round", "accept_as_is", "cancel"]),
+                    now,
+                ),
+            )
+            return "escalated", "correction_round_cap", corr_rounds
+        return "changes_requested", None, corr_rounds + 1
+
+    def refresh_ready_dependent_baselines_for_active_runs(self) -> int:
+        """Heal unblocked building dependents lacking baseline/release across active runs."""
+        with self.store.read_tx() as conn:
+            run_rows = conn.execute(
+                """
+                SELECT DISTINCT r.run_id
+                FROM runs r
+                JOIN milestones m ON m.run_id = r.run_id
+                WHERE r.status = 'active' AND m.status = 'building'
+                  AND (m.baseline_tree IS NULL OR (m.depends_on_json != '[]' AND m.baseline_ref_json IS NULL))
+                """
+            ).fetchall()
+        healed = 0
+        for rr in run_rows:
+            rid = str(rr["run_id"])
+            self._refresh_ready_dependent_baselines(rid)
+            healed += 1
+        return healed
+
     # ------------------------------------------------------------------
     # Typed Mutating Commands
     # ------------------------------------------------------------------
@@ -1306,6 +1421,18 @@ class DocketEngine:
                 (caller, (user_instruction or caller).strip(), now, ctr["contract_id"]),
             )
             new_rev = int(ms_row["revision"]) + 1
+            deps_all_approved = self._deps_all_approved(conn, run_id, ms_row["depends_on_json"])
+            has_baseline = baseline_capture is not None or ms_row["baseline_tree"] is not None
+            ready_to_build = deps_all_approved and (not run_row["repo_root"] or has_baseline)
+            baseline_ref_val = (
+                canonical_json(baseline_capture)
+                if baseline_capture is not None
+                else (
+                    canonical_json({"deferred_released": False, "released_at_freeze": True})
+                    if (not run_row["repo_root"] and ready_to_build)
+                    else None
+                )
+            )
             conn.execute(
                 """
                 UPDATE milestones
@@ -1317,16 +1444,13 @@ class DocketEngine:
                 (
                     ctr["contract_id"],
                     baseline_capture["tree_sha"] if baseline_capture else None,
-                    canonical_json(baseline_capture) if baseline_capture else None,
+                    baseline_ref_val,
                     new_rev,
                     now,
                     milestone_id,
                 ),
             )
             self._ensure_initial_sessions(conn, run_row, ms_row)
-            deps_all_approved = self._deps_all_approved(conn, run_id, ms_row["depends_on_json"])
-            has_baseline = baseline_capture is not None or ms_row["baseline_tree"] is not None
-            ready_to_build = deps_all_approved and (not run_row["repo_root"] or has_baseline)
             event_id = self.store.emit_event(
                 conn,
                 "run",
@@ -1342,22 +1466,25 @@ class DocketEngine:
                 "contract_id": ctr["contract_id"],
                 "contract_sha256": ctr["contract_sha256"],
                 "baseline_tree": baseline_capture["tree_sha"] if baseline_capture else ms_row["baseline_tree"],
+                "ready_to_build": ready_to_build,
                 "milestone_status": "building",
                 "revision": new_rev,
                 "event_id": event_id,
             }
 
         res, replayed = self.store.run_idempotent_ex(request_id, "contract.freeze", caller, payload, op)
-        if not replayed and res.get("baseline_tree") is None:
+        if not res.get("ready_to_build"):
             self._refresh_ready_dependent_baselines(run_id, only_milestone_id=res["milestone_id"])
             with self.store.read_tx() as conn:
                 ms_chk = conn.execute(
-                    "SELECT baseline_tree, revision FROM milestones WHERE milestone_id = ?",
+                    "SELECT baseline_tree, baseline_ref_json, revision FROM milestones WHERE milestone_id = ?",
                     (res["milestone_id"],),
                 ).fetchone()
-            if ms_chk is not None and ms_chk["baseline_tree"]:
+            if ms_chk is not None and (ms_chk["baseline_tree"] or ms_chk["baseline_ref_json"]):
                 res["baseline_tree"] = ms_chk["baseline_tree"]
                 res["revision"] = int(ms_chk["revision"])
+                res["ready_to_build"] = True
+                self.store.update_operation_result(res["request_id"], "contract.freeze", res)
         return res
 
     def amend_contract(
@@ -1551,7 +1678,6 @@ class DocketEngine:
         observed_revision: int | None = None
         observed_contract_id: str | None = None
         diff_bytes: bytes | None = None
-        deferred_baseline_capture: dict[str, Any] | None = None
 
         if not blocked:
             with self.store.read_tx() as conn:
@@ -1617,12 +1743,10 @@ class DocketEngine:
             assert ctr_row_r is not None
             v_cmds_r = [c for c in json.loads(ctr_row_r["verify_cmds_json"]) if str(c).strip()]
             if repo_root_r and not baseline_tree_r:
-                # Self-heal ready deferred dependent milestone if baseline refresh failed or raced at freeze.
-                self._refresh_ready_dependent_baselines(run_id, only_milestone_id=str(ms_row_r["milestone_id"]))
-                with self.store.read_tx() as conn:
-                    ms_refetched = self._get_milestone(conn, run_id, milestone_ref)
-                    baseline_tree_r = ms_refetched["baseline_tree"]
-                    observed_revision = int(ms_refetched["revision"])
+                raise ConflictError(
+                    "BASELINE_MISSING",
+                    "Git-backed submission requires a captured milestone baseline_tree; wait for dependent baseline capture before editing.",
+                )
 
             if repo_root_r:
                 if verify_status == "passed" and not run_verify:
@@ -2722,6 +2846,8 @@ class DocketEngine:
             new_rev: int | None = None
             retired_limitation: str | None = None
             run_ready = False
+            approved_via_waiver = False
+            waived_findings: list[dict[str, Any]] = []
 
             if milestone_id is not None:
                 ms_row = conn.execute(
@@ -2833,28 +2959,26 @@ class DocketEngine:
                             ms_status = "approved"
                             hold_reason = None
                         elif other_open is None:
-                            conn.execute(
-                                "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
-                                (rnd["round_id"],),
+                            ms_status, hold_reason, corr_rounds = self._apply_changes_requested_or_escalate(
+                                conn,
+                                run_id,
+                                ms_row,
+                                rnd,
+                                corr_rounds,
+                                max_corr,
+                                now,
+                                count_round=(rnd is None or rnd["verdict"] != "changes_requested"),
                             )
-                            ms_status = "changes_requested"
-                            hold_reason = None
                     elif clean_choice in {"not_covered", "retire_limitation"}:
                         if clean_choice == "retire_limitation" and q_row["limitation_id"]:
                             retired_limitation = str(q_row["limitation_id"])
-                            conn.execute(
-                                """
-                                UPDATE accepted_limitations
-                                SET status = 'retired', retired_by = ?, retired_reason = ?,
-                                    retired_at = ?, revision = revision + 1
-                                WHERE limitation_id = ?
-                                """,
-                                (
-                                    caller,
-                                    note.strip() or "Retired during finding dispute",
-                                    now,
-                                    retired_limitation,
-                                ),
+                            self._retire_limitation_in_tx(
+                                conn,
+                                caller,
+                                retired_limitation,
+                                reason=note.strip() or "Retired during finding dispute",
+                                user_instruction=user_instruction,
+                                now=now,
                             )
                         conn.execute(
                             """
@@ -2865,12 +2989,16 @@ class DocketEngine:
                             (note.strip() or f"Dispute resolved: {clean_choice}", now, fnd["finding_id"]),
                         )
                         if other_open is None:
-                            conn.execute(
-                                "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
-                                (rnd["round_id"],),
+                            ms_status, hold_reason, corr_rounds = self._apply_changes_requested_or_escalate(
+                                conn,
+                                run_id,
+                                ms_row,
+                                rnd,
+                                corr_rounds,
+                                max_corr,
+                                now,
+                                count_round=(rnd is None or rnd["verdict"] != "changes_requested"),
                             )
-                            ms_status = "changes_requested"
-                            hold_reason = None
 
                 elif q_kind == "holding_question":
                     if q_row["finding_id"]:
@@ -2895,7 +3023,27 @@ class DocketEngine:
                             if rnd is not None
                             else None
                         )
-                        if clean_choice == "approve" and rnd is not None and open_defects is None:
+                        non_approve_answer = conn.execute(
+                            """
+                            SELECT 1 FROM questions
+                            WHERE run_id = ? AND milestone_id = ? AND kind = 'holding_question'
+                              AND status = 'answered' AND answer_choice != 'approve'
+                              AND (? IS NULL OR round_id = ? OR round_id IS NULL)
+                            LIMIT 1
+                            """,
+                            (
+                                run_id,
+                                milestone_id,
+                                rnd["round_id"] if rnd is not None else None,
+                                rnd["round_id"] if rnd is not None else None,
+                            ),
+                        ).fetchone()
+                        if (
+                            clean_choice == "approve"
+                            and non_approve_answer is None
+                            and rnd is not None
+                            and open_defects is None
+                        ):
                             self._assert_can_approve_round(
                                 conn,
                                 run_row,
@@ -2915,44 +3063,9 @@ class DocketEngine:
                             ms_status = "approved"
                             hold_reason = None
                         else:
-                            if rnd is not None:
-                                conn.execute(
-                                    "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
-                                    (rnd["round_id"],),
-                                )
-                            if open_defects is not None:
-                                if corr_rounds >= max_corr:
-                                    esc_code = self._next_question_code(conn, run_id)
-                                    esc_id = new_id("qst")
-                                    conn.execute(
-                                        """
-                                        INSERT INTO questions (
-                                            question_id, run_id, milestone_id, finding_id, round_id,
-                                            source_revision, code, kind, prompt, options_json,
-                                            status, created_at
-                                        ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'round_cap_escalation', ?, ?, 'open', ?)
-                                        """,
-                                        (
-                                            esc_id,
-                                            run_id,
-                                            milestone_id,
-                                            rnd["round_id"] if rnd is not None else None,
-                                            int(ms_row["revision"]),
-                                            esc_code,
-                                            f"Milestone {ms_row['code']} hit correction_rounds={corr_rounds}/{max_corr}. Grant 1 extra round, accept as-is, or cancel?",
-                                            canonical_json(["grant_round", "accept_as_is", "cancel"]),
-                                            now,
-                                        ),
-                                    )
-                                    ms_status = "escalated"
-                                    hold_reason = "correction_round_cap"
-                                else:
-                                    corr_rounds += 1
-                                    ms_status = "changes_requested"
-                                    hold_reason = None
-                            else:
-                                ms_status = "building"
-                                hold_reason = None
+                            ms_status, hold_reason, corr_rounds = self._apply_changes_requested_or_escalate(
+                                conn, run_id, ms_row, rnd, corr_rounds, max_corr, now
+                            )
 
                 elif q_kind == "blocked_escalation":
                     if clean_choice == "resume":
@@ -2989,26 +3102,52 @@ class DocketEngine:
                         )
                         ms_status = "approved"
                         hold_reason = None
+                        approved_via_waiver = True
                         if rnd is not None:
+                            w_rows = conn.execute(
+                                """
+                                SELECT code, bucket, criterion_id, title, observation
+                                FROM findings
+                                WHERE round_id = ? AND bucket = 'in_scope_defect'
+                                  AND status IN ('open', 'carried_regression', 'disputed')
+                                ORDER BY code
+                                """,
+                                (rnd["round_id"],),
+                            ).fetchall()
+                            waived_findings = [
+                                {
+                                    "code": str(r["code"]),
+                                    "bucket": str(r["bucket"]),
+                                    "status": "waived",
+                                    "criterion_id": r["criterion_id"],
+                                    "title": str(r["title"]),
+                                    "observation": str(r["observation"]),
+                                    "tag": str(r["criterion_id"] or "scope"),
+                                }
+                                for r in w_rows
+                            ]
+                            waive_note = f"waived via accept_as_is: {note.strip()}".strip(": ")
                             conn.execute(
                                 """
                                 UPDATE findings
-                                SET status = 'resolved', resolution_note = ?, updated_at = ?
+                                SET status = 'waived', resolution_note = ?, updated_at = ?
                                 WHERE round_id = ? AND bucket = 'in_scope_defect'
                                   AND status IN ('open', 'carried_regression', 'disputed')
                                 """,
                                 (
-                                    f"waived via accept_as_is: {note.strip()}".strip(": "),
+                                    waive_note,
                                     now,
                                     rnd["round_id"],
                                 ),
                             )
                             conn.execute(
                                 """
-                                UPDATE rounds SET status = 'approved', verdict = 'approve', decided_at = ?
+                                UPDATE rounds
+                                SET status = 'approved', verdict = 'approve',
+                                    verdict_by = ?, verdict_summary = ?, decided_at = ?
                                 WHERE round_id = ?
                                 """,
-                                (now, rnd["round_id"]),
+                                (caller, waive_note, now, rnd["round_id"]),
                             )
                     elif clean_choice == "cancel":
                         ms_status = "cancelled"
@@ -3053,6 +3192,8 @@ class DocketEngine:
                 "milestone_status": ms_status,
                 "retired_limitation": retired_limitation,
                 "correction_rounds": corr_rounds if milestone_id is not None else 0,
+                "approved_via_waiver": approved_via_waiver,
+                "waived_findings": waived_findings,
                 "run_ready_to_finish": run_ready,
                 "revision": new_rev,
                 "event_id": event_id,
@@ -3080,7 +3221,12 @@ class DocketEngine:
                     str(ms_info["code"]),
                     ms_info["builder_model"],
                     ms_info["reviewer_model"],
-                    {"verdict": "approve", "correction_rounds": int(res.get("correction_rounds", 0)), "findings": []},
+                    {
+                        "verdict": "approve",
+                        "correction_rounds": int(res.get("correction_rounds", 0)),
+                        "approved_via_waiver": bool(res.get("approved_via_waiver")),
+                        "findings": list(res.get("waived_findings") or []),
+                    },
                     state_dir=self.feedback_state_dir,
                 )
         return res
@@ -3197,31 +3343,12 @@ class DocketEngine:
         }
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
-            row = conn.execute(
-                "SELECT * FROM accepted_limitations WHERE limitation_id = ?",
-                (limitation_id,),
-            ).fetchone()
-            if row is None:
-                raise NotFoundError("LIMITATION_NOT_FOUND", f"Limitation {limitation_id!r} not found.")
-            if row["status"] != "active":
-                raise ConflictError("LIMITATION_ALREADY_RETIRED", f"Limitation {limitation_id!r} is already retired.")
-            now = utc_now()
-            new_rev = int(row["revision"]) + 1
-            conn.execute(
-                """
-                UPDATE accepted_limitations
-                SET status = 'retired', retired_by = ?, retired_reason = ?,
-                    retired_at = ?, revision = ?
-                WHERE limitation_id = ?
-                """,
-                (caller, reason.strip(), now, new_rev, limitation_id),
-            )
-            event_id = self.store.emit_event(
+            new_rev, event_id = self._retire_limitation_in_tx(
                 conn,
-                "limitation",
+                caller,
                 limitation_id,
-                "limitation.retired",
-                payload={"limitation_id": limitation_id, "reason": reason.strip()},
+                reason=reason,
+                user_instruction=user_instruction,
             )
             return {
                 "limitation_id": limitation_id,
@@ -3326,7 +3453,7 @@ class DocketEngine:
                     """,
                     (new_rh, new_rm, now, milestone_id),
                 )
-                conn.execute(
+                cur_ret_rev = conn.execute(
                     """
                     UPDATE sessions
                     SET status = 'retired', retired_reason = 'milestone reassigned pre-freeze',
@@ -3336,6 +3463,49 @@ class DocketEngine:
                     """,
                     (now, now, milestone_id),
                 )
+                if cur_ret_rev.rowcount > 0 and ms_row["status"] == "critique":
+                    max_r_gen = int(
+                        conn.execute(
+                            """
+                            SELECT COALESCE(MAX(generation), 0) FROM sessions
+                            WHERE workflow_kind = 'run' AND milestone_id = ? AND role = 'reviewer'
+                            """,
+                            (milestone_id,),
+                        ).fetchone()[0]
+                    )
+                    new_r_sid = new_id("ses")
+                    new_r_gen = max_r_gen + 1
+                    r_logical = normalize_herdr_name(f"{ms_row['code']}-reviewer-g{new_r_gen}")
+                    r_hname = self._make_herdr_name(r_logical, new_r_sid)
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            session_id, workflow_kind, workflow_id, milestone_id, role,
+                            agent_name, herdr_name, harness, model, generation, status, created_at, updated_at
+                        ) VALUES (?, 'run', ?, ?, 'reviewer', ?, ?, ?, ?, ?, 'pending', ?, ?)
+                        """,
+                        (
+                            new_r_sid,
+                            run_id,
+                            milestone_id,
+                            r_logical,
+                            r_hname,
+                            new_rh,
+                            new_rm,
+                            new_r_gen,
+                            now,
+                            now,
+                        ),
+                    )
+                    self.store.emit_event(
+                        conn,
+                        "run",
+                        run_id,
+                        "contract.critique_required",
+                        milestone_id=milestone_id,
+                        target_role="reviewer",
+                        payload={"contract_id": ms_row["active_contract_id"], "session_id": new_r_sid},
+                    )
             event_id = self.store.emit_event(
                 conn,
                 "run",
@@ -3600,7 +3770,7 @@ class DocketEngine:
             }
 
         res, replayed = self.store.run_idempotent_ex(request_id, "run.finish", caller, payload, op)
-        if not replayed:
+        if not replayed or "cleanup" not in res:
             res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
             self.store.update_operation_result(res["request_id"], "run.finish", res)
         return res
@@ -3703,7 +3873,7 @@ class DocketEngine:
             }
 
         res, replayed = self.store.run_idempotent_ex(request_id, "run.cancel", caller, payload, op)
-        if not replayed:
+        if not replayed or "cleanup" not in res:
             res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
             self.store.update_operation_result(res["request_id"], "run.cancel", res)
         return res

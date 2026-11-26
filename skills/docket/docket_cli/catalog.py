@@ -9,7 +9,7 @@ import re
 import shutil
 from typing import Any
 
-from .common import atomic_write_bytes, canonical_json, ensure_private_dir, utc_now
+from .common import atomic_write_bytes, ensure_private_dir, utc_now
 from .errors import NotFoundError, StorageError, ValidationError
 
 KNOWN_HARNESSES: tuple[str, ...] = ("claude", "codex", "agy", "opencode", "herdr")

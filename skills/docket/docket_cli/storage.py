@@ -6,10 +6,8 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import random
 import re
 import sqlite3
-import time
 from typing import Any, Callable, Iterator
 
 from .common import (
@@ -210,7 +208,7 @@ CREATE TABLE IF NOT EXISTS findings (
     baseline_reproduced INTEGER NOT NULL DEFAULT 0 CHECK (baseline_reproduced IN (0, 1)),
     limitation_id TEXT,
     status TEXT NOT NULL CHECK (
-        status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'queued')
+        status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'waived', 'queued')
     ),
     resolution_note TEXT,
     created_at TEXT NOT NULL,
@@ -408,6 +406,7 @@ class DocketStore:
         self.blobs_dir = self.data_root / "blobs"
         self.git_objects_dir = self.data_root / "git-objects"
         self._schema_checked = False
+        self.bound_session: dict[str, Any] | None = None
 
     def _ensure_dirs(self) -> None:
         docket_parent = self.project_root / ".docket"
@@ -520,6 +519,21 @@ class DocketStore:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_esg ON deliveries(event_id, session_id, generation)"
         )
+        conn.execute(
+            """
+            UPDATE questions
+            SET round_id = (
+                SELECT r.round_id
+                FROM milestones m
+                JOIN rounds r ON r.milestone_id = m.milestone_id AND r.round_number = m.current_round
+                WHERE m.milestone_id = questions.milestone_id
+            )
+            WHERE status = 'open'
+              AND round_id IS NULL
+              AND milestone_id IS NOT NULL
+              AND kind IN ('holding_question', 'dispute_limitation', 'blocked_escalation', 'round_cap_escalation')
+            """
+        )
 
         conn.execute(
             """
@@ -581,7 +595,11 @@ class DocketStore:
                 idx_row = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_deliveries_unique_esg'"
                 ).fetchone()
-                needs_migrate = found_ver < SCHEMA_VERSION or idx_row is None
+                f_tbl_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+                ).fetchone()
+                needs_findings_rebuild = f_tbl_row is not None and "'waived'" not in str(f_tbl_row["sql"] or "")
+                needs_migrate = found_ver < SCHEMA_VERSION or idx_row is None or needs_findings_rebuild
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -591,15 +609,76 @@ class DocketStore:
         if needs_migrate:
             mconn = self._connect(set_wal=True)
             try:
+                f_ddl_row = mconn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+                ).fetchone()
+                rebuild_findings = f_ddl_row is not None and "'waived'" not in str(f_ddl_row["sql"] or "")
+                if rebuild_findings:
+                    mconn.execute("PRAGMA foreign_keys = OFF")
                 self._begin_with_retry(mconn, "BEGIN IMMEDIATE")
                 try:
+                    if rebuild_findings:
+                        mconn.execute(
+                            """
+                            CREATE TABLE findings_v3 (
+                                finding_id TEXT PRIMARY KEY,
+                                round_id TEXT NOT NULL REFERENCES rounds(round_id),
+                                milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+                                code TEXT NOT NULL,
+                                bucket TEXT NOT NULL CHECK (bucket IN ('in_scope_defect', 'holding_question', 'queued_note')),
+                                criterion_id TEXT,
+                                title TEXT NOT NULL,
+                                observation TEXT NOT NULL,
+                                paths_json TEXT NOT NULL DEFAULT '[]',
+                                baseline_reproduced INTEGER NOT NULL DEFAULT 0 CHECK (baseline_reproduced IN (0, 1)),
+                                limitation_id TEXT,
+                                status TEXT NOT NULL CHECK (
+                                    status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'waived', 'queued')
+                                ),
+                                resolution_note TEXT,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL,
+                                UNIQUE (round_id, code)
+                            )
+                            """
+                        )
+                        mconn.execute(
+                            """
+                            INSERT INTO findings_v3 (
+                                finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
+                                observation, paths_json, baseline_reproduced, limitation_id, status,
+                                resolution_note, created_at, updated_at
+                            )
+                            SELECT finding_id, round_id, milestone_id, code, bucket, criterion_id, title,
+                                   observation, paths_json, baseline_reproduced, limitation_id, status,
+                                   resolution_note, created_at, updated_at
+                            FROM findings
+                            """
+                        )
+                        mconn.execute("DROP TABLE findings")
+                        mconn.execute("ALTER TABLE findings_v3 RENAME TO findings")
+                        mconn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_findings_milestone_status ON findings(milestone_id, status)"
+                        )
                     self._migrate_schema_in_tx(mconn)
+                    if rebuild_findings:
+                        fk_errs = mconn.execute("PRAGMA foreign_key_check").fetchall()
+                        if fk_errs:
+                            raise StorageError(
+                                "MIGRATION_FK_ERROR",
+                                "Foreign key check failed after findings table migration.",
+                            )
                     mconn.execute("COMMIT")
                 except BaseException:
                     if mconn.in_transaction:
                         mconn.execute("ROLLBACK")
                     raise
             finally:
+                if rebuild_findings:
+                    try:
+                        mconn.execute("PRAGMA foreign_keys = ON")
+                    except sqlite3.Error:
+                        pass
                 mconn.close()
         self._schema_checked = True
 
@@ -841,6 +920,28 @@ class DocketStore:
         payload_sha = sha256_json(payload)
 
         with self.write_tx() as conn:
+            if self.bound_session is not None and command not in {"session.register", "delivery.ack"}:
+                from .errors import AuthError
+
+                bs_id = str(self.bound_session["session_id"])
+                bs_gen = int(self.bound_session["generation"])
+                bs_row = conn.execute(
+                    "SELECT status, generation FROM sessions WHERE session_id = ?",
+                    (bs_id,),
+                ).fetchone()
+                if bs_row is None:
+                    raise AuthError("SESSION_NOT_FOUND", f"Bound session {bs_id!r} no longer exists.")
+                if bs_row["status"] in {"retired", "closed"}:
+                    raise AuthError(
+                        "SESSION_RETIRED",
+                        f"Bound session {bs_id!r} is {bs_row['status']!r} and can no longer mutate state.",
+                    )
+                if int(bs_row["generation"]) != bs_gen:
+                    raise AuthError(
+                        "SESSION_RETIRED",
+                        f"Bound session {bs_id!r} generation changed ({bs_row['generation']} != {bs_gen}).",
+                    )
+
             existing = conn.execute(
                 "SELECT command, caller, payload_sha256, response_json FROM operations WHERE request_id = ?",
                 (req_id,),

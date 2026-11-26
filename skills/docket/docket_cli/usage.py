@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from .common import VERSION, cleanup_run_workdirs, ensure_private_dir, new_id
+from .common import VERSION, _fsync_dir, cleanup_run_workdirs, new_id
 from .errors import ValidationError
 from .feedback import append_feedback
 from .storage import DocketStore
@@ -557,7 +557,7 @@ def sync_skill(
     *,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """Dry-run or apply staged skill replacement excluding __pycache__ and *.pyc (drops target-only files)."""
+    """Dry-run or apply non-destructive atomic skill overlay excluding __pycache__ and *.pyc."""
     raw_target = Path(target_dir)
     if raw_target.is_symlink():
         raise ValidationError("INVALID_SYNC_TARGET", f"Sync target {raw_target} cannot be a symlink.")
@@ -583,10 +583,20 @@ def sync_skill(
         if item.is_file():
             files.append(str(item.relative_to(src)))
 
+    src_rel_set = set(files)
+    preserved: list[str] = []
+    if dst.exists():
+        for item in sorted(dst.rglob("*")):
+            if "__pycache__" in item.parts or item.suffix == ".pyc" or ".ruff_cache" in item.parts:
+                continue
+            if item.is_file():
+                rel_posix = item.relative_to(dst).as_posix()
+                if rel_posix not in src_rel_set:
+                    preserved.append(rel_posix)
+
     if apply:
         dst.parent.mkdir(parents=True, exist_ok=True)
         staging = dst.parent / f".docket-sync-{new_id()}"
-        backup: Path | None = None
         try:
             shutil.copytree(
                 src,
@@ -608,21 +618,41 @@ def sync_skill(
                     "INVALID_SKILL_SOURCE",
                     f"Staged skill smoke check failed: {smoke.stderr.strip() or smoke.stdout.strip()}",
                 )
-            if dst.exists():
-                backup = dst.parent / f".docket-sync-bak-{new_id()}"
-                os.replace(dst, backup)
-            os.replace(staging, dst)
-        except BaseException:
-            if backup is not None and backup.exists() and not dst.exists():
-                try:
-                    os.replace(backup, dst)
-                except OSError:
-                    pass
+            if not dst.exists():
+                os.rename(staging, dst)
+                _fsync_dir(dst.parent)
+            else:
+                touched_dirs: set[Path] = set()
+                for rel_str in files:
+                    src_file = staging / rel_str
+                    dst_file = dst / rel_str
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_file = dst_file.parent / f".docket-sync-tmp-{new_id()}"
+                    is_exec = rel_str == "bin/docket" or (
+                        rel_str.startswith("hooks/") and rel_str.endswith(".sh")
+                    )
+                    mode = 0o755 if is_exec else (src_file.stat().st_mode & 0o777)
+                    data = src_file.read_bytes()
+                    fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+                    try:
+                        view = memoryview(data)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(fd, view[written:])
+                        os.fsync(fd)
+                        os.fchmod(fd, mode)
+                    except BaseException:
+                        os.close(fd)
+                        tmp_file.unlink(missing_ok=True)
+                        raise
+                    else:
+                        os.close(fd)
+                    os.replace(tmp_file, dst_file)
+                    touched_dirs.add(dst_file.parent)
+                for d in sorted(touched_dirs):
+                    _fsync_dir(d)
+        finally:
             shutil.rmtree(staging, ignore_errors=True)
-            raise
-        else:
-            if backup is not None and backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
 
     return {
         "applied": bool(apply),
@@ -631,6 +661,7 @@ def sync_skill(
         "target": str(dst),
         "file_count": len(files),
         "files": files,
+        "preserved_target_only_files": preserved,
     }
 
 

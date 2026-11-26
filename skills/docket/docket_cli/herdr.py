@@ -34,7 +34,9 @@ class HerdrClient:
         argv = ["herdr", *args]
         try:
             proc = self.runner(argv, self.cwd)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            raise HerdrError("HERDR_TIMEOUT", f"Timed out executing {argv!r}: {exc}") from exc
+        except OSError as exc:
             raise HerdrError("HERDR_EXEC_FAILED", f"Failed executing {argv!r}: {exc}") from exc
         if proc.returncode != 0:
             msg = proc.stderr.strip() or proc.stdout.strip() or f"herdr exited {proc.returncode}"
@@ -225,7 +227,7 @@ def deliver_to_session(
     now = utc_now()
 
     with store.write_tx() as conn:
-        conn.execute(
+        ins_cur = conn.execute(
             """
             INSERT OR IGNORE INTO deliveries (
                 delivery_id, event_id, session_id, generation, payload_blob_sha256,
@@ -236,29 +238,66 @@ def deliver_to_session(
         )
         row = conn.execute(
             """
-            SELECT delivery_id, status FROM deliveries
+            SELECT delivery_id, status, method FROM deliveries
             WHERE event_id = ? AND session_id = ? AND generation = ?
             """,
             (event_id, session_id, generation),
         ).fetchone()
         assert row is not None
         delivery_id = str(row["delivery_id"])
-        if row["status"] == "picked_up":
-            return {
-                "delivery_id": delivery_id,
-                "event_id": event_id,
-                "session_id": session_id,
-                "agent_name": agent_name,
-                "generation": generation,
-                "status": "picked_up",
-                "turn_confirmed": True,
-                "error_text": None,
-            }
+        if ins_cur.rowcount == 0:
+            cur_st = str(row["status"])
+            cur_method = str(row["method"] or "")
+            if cur_st in {"picked_up", "started", "pending"} or (cur_st == "sent" and cur_method != "stop_hook"):
+                return {
+                    "delivery_id": delivery_id,
+                    "event_id": event_id,
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "generation": generation,
+                    "status": cur_st,
+                    "turn_confirmed": cur_st in {"picked_up", "started"},
+                    "error_text": None,
+                }
+            claim_cur = conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'pending', method = ?, payload_blob_sha256 = ?,
+                    attempt = attempt + 1, last_nudge_at = ?, updated_at = ?
+                WHERE delivery_id = ?
+                  AND (status = 'failed' OR (status = 'sent' AND method = 'stop_hook'))
+                """,
+                (method, payload_sha, now, now, delivery_id),
+            )
+            if claim_cur.rowcount == 0:
+                latest_row = conn.execute(
+                    "SELECT status FROM deliveries WHERE delivery_id = ?", (delivery_id,)
+                ).fetchone()
+                latest_st = str(latest_row["status"]) if latest_row is not None else cur_st
+                return {
+                    "delivery_id": delivery_id,
+                    "event_id": event_id,
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "generation": generation,
+                    "status": latest_st,
+                    "turn_confirmed": latest_st in {"picked_up", "started"},
+                    "error_text": None,
+                }
 
     final_status = "sent"
     error_text: str | None = None
     turn_confirmed = False
     active_target = herdr_name
+    if pane_id and herdr_name != pane_id:
+        try:
+            probe_info = herdr.get_agent(herdr_name)
+            probe_agent = probe_info.get("agent") if isinstance(probe_info.get("agent"), dict) else probe_info
+            resolved_pane = str((probe_agent or {}).get("pane_id") or "").strip()
+            if resolved_pane and resolved_pane != pane_id:
+                active_target = pane_id
+        except HerdrError:
+            pass
 
     try:
         try:
@@ -278,7 +317,7 @@ def deliver_to_session(
     except HerdrError as exc:
         error_text = f"[{exc.code}] {exc.message}"
         if exc.code in {"timeout", "agent_prompt_stalled", "HERDR_TIMEOUT"}:
-            # Input reached the pane, only waiting for status transition timed out.
+            # Prompt submission may have reached the pane before waiting timed out; record 'sent' and do not auto-replay.
             final_status = "sent"
         else:
             final_status = "failed"

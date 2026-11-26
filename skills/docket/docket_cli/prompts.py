@@ -228,7 +228,7 @@ def render_reviewer_prompt(
         lines.extend(
             [
                 f"Evidence SHA: `{latest['evidence_sha256']}` | verify={latest['verify_status']} | changed: {paths}",
-                f"Inspect: `{cmd_root} diff --run-id {run_id} --milestone {code}` | `{cmd_root} evidence --run-id {run_id} --milestone {code}` | `{cmd_root} checkout --run-id {run_id} --milestone {code}`",
+                f"Inspect: `{cmd_root} diff --run-id {run_id} --milestone {code} --round {latest['round_number']}` | `{cmd_root} evidence --run-id {run_id} --milestone {code} --round {latest['round_number']}` | `{cmd_root} checkout --run-id {run_id} --milestone {code} --round {latest['round_number']}`",
                 f"Baseline Probe: `{cmd_root} probe-baseline --run-id {run_id} --milestone {code} --cmd \"...\"`",
             ]
         )
@@ -282,7 +282,7 @@ def render_critique_prompt(
         [
             "",
             "## Output",
-            f"Record missing writers/races, key oracle probes, and open questions via `{cmd_root} plan critique --run-id {run_id} --milestone {code} --notes \"...\"`.",
+            f"Record missing writers/races, key oracle probes, and open questions via `{cmd_root} plan critique --run-id {run_id} --milestone {code} --expected-revision {ms['revision']} --notes \"...\"`.",
         ]
     )
     return "\n".join(lines).strip() + "\n"

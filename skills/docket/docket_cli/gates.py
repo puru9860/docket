@@ -18,12 +18,11 @@ _IMPORT_ERROR_MARKERS: tuple[str, ...] = ("ImportError", "ModuleNotFoundError")
 
 
 def _isolated_cmd_env(cwd: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("PIP_CACHE_DIR", str(cwd / ".docket-tmp-pip-cache"))
     env["npm_config_cache"] = str(cwd / ".docket-tmp-npm-cache")
     env["GIT_CEILING_DIRECTORIES"] = str(cwd.parent)
-    env["GIT_DIR"] = str(cwd / ".docket-no-git")
     return env
 
 

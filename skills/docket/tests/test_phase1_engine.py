@@ -17,7 +17,7 @@ if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
 from docket_cli.engine import DocketEngine, evaluate_critique_triggers
-from docket_cli.errors import AuthError, ConflictError, IdempotencyError, ValidationError
+from docket_cli.errors import AuthError, ConflictError, ValidationError
 from docket_cli.storage import DocketStore
 
 
@@ -477,7 +477,7 @@ class Phase1EngineTests(unittest.TestCase):
         self.assertEqual(ctx_dep.exception.code, "DEPENDENCY_NOT_APPROVED")
 
         # Submit M01; stale revision and stale evidence_sha256 refused
-        sub1 = self.engine.submit_round(
+        self.engine.submit_round(
             "builder",
             rid,
             "M01",

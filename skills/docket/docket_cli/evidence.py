@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -9,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from .common import ensure_private_dir, new_id, utc_now
+from .common import atomic_write_bytes, ensure_private_dir, new_id, utc_now
 from .errors import StorageError, ValidationError
 from .storage import DocketStore
 
@@ -43,7 +45,34 @@ GIT_CALLER_ENV: tuple[str, ...] = (
     "GIT_DIFF_OPTS",
 )
 
-READONLY_DEP_DIRS: tuple[str, ...] = ("node_modules", ".venv", "venv")
+# Cooperative same-UID dependency directory symlinks (node_modules, .venv, venv).
+SHARED_DEP_DIRS: tuple[str, ...] = ("node_modules", ".venv", "venv")
+READONLY_DEP_DIRS: tuple[str, ...] = SHARED_DEP_DIRS
+
+
+def _resolve_global_excludes_file() -> str | None:
+    """Resolve user global gitignore / XDG ignore path without leaking caller Git overrides."""
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in GIT_CALLER_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)
+    }
+    home_dir = Path(clean_env.get("HOME") or str(Path.home())).resolve()
+    res = subprocess.run(
+        ["git", "config", "--global", "--path", "--get", "core.excludesFile"],
+        cwd=str(home_dir if home_dir.is_dir() else Path.cwd()),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    xdg_base = Path(clean_env.get("XDG_CONFIG_HOME") or (home_dir / ".config")).expanduser()
+    xdg_ignore = xdg_base / "git" / "ignore"
+    if xdg_ignore.is_file():
+        return str(xdg_ignore)
+    return None
 
 
 def git_env() -> dict[str, str]:
@@ -274,29 +303,60 @@ def _materialize_tree_closure(
         raise StorageError("GIT_CAPTURE_FAILED", f"self-contained object check failed: {err}")
 
 
-def _repo_filter_disable_args(repo_path: Path, env: dict[str, str]) -> list[str]:
-    """Disable any local filter.<name>.* clean/smudge/process/required config on capture or export."""
+_ATTR_FILTER_RE = re.compile(r"(?:^|\s)filter=([A-Za-z0-9_.-]+)")
+
+
+def _repo_filter_disable_args(repo_path: Path, env: dict[str, str], *, git_dir: str | None = None) -> list[str]:
+    """Disable filter.<name>.* clean/smudge/process/required config across local/included/worktree configs and attributes."""
+    seen_kv: dict[str, str] = {}
     r = _run_git(
         repo_path,
         "config",
-        "--local",
+        "--includes",
         "--name-only",
         "--get-regexp",
         r"^filter\.",
         env=env,
     )
-    if r.returncode != 0 or not r.stdout:
-        return []
-    args: list[str] = []
-    for raw_key in r.stdout.splitlines():
-        key = raw_key.strip()
-        if not key:
+    if r.returncode == 0 and r.stdout:
+        for raw_key in r.stdout.splitlines():
+            key = raw_key.strip()
+            if not key:
+                continue
+            lower = key.lower()
+            if lower.endswith(".required"):
+                seen_kv[key] = "false"
+            elif lower.endswith((".clean", ".smudge", ".process")):
+                seen_kv[key] = ""
+
+    attr_files = [repo_path / ".gitattributes"]
+    if git_dir:
+        attr_files.append(Path(git_dir) / "info" / "attributes")
+    else:
+        attr_files.append(repo_path / ".git" / "info" / "attributes")
+    for af in attr_files:
+        if not af.is_file():
             continue
-        lower = key.lower()
-        if lower.endswith(".required"):
-            args.extend(["-c", f"{key}=false"])
-        elif lower.endswith((".clean", ".smudge", ".process")):
-            args.extend(["-c", f"{key}="])
+        try:
+            text = af.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            for m in _ATTR_FILTER_RE.finditer(stripped):
+                fname = m.group(1)
+                if fname == "lfs":
+                    continue
+                seen_kv.setdefault(f"filter.{fname}.clean", "")
+                seen_kv.setdefault(f"filter.{fname}.smudge", "")
+                seen_kv.setdefault(f"filter.{fname}.process", "")
+                seen_kv.setdefault(f"filter.{fname}.required", "false")
+
+    args: list[str] = []
+    for k, v in sorted(seen_kv.items()):
+        args.extend(["-c", f"{k}={v}"])
     return args
 
 
@@ -322,10 +382,12 @@ def resolve_and_materialize_tree(
                 f"Candidate tree {clean_ref!r} does not exist or is not a Git tree.",
             )
         resolved_sha = r_rev.stdout.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{40}", resolved_sha):
+        empty_tree = (repo_info.get("empty_tree") or "").strip()
+        expected_lens = {len(empty_tree)} if len(empty_tree) in {40, 64} else {40, 64}
+        if len(resolved_sha) not in expected_lens or not re.fullmatch(r"[0-9a-f]+", resolved_sha):
             raise ValidationError(
                 "INVALID_CANDIDATE_TREE",
-                f"Candidate tree {clean_ref!r} did not resolve to a valid SHA-1 tree.",
+                f"Candidate tree {clean_ref!r} did not resolve to a valid Git tree SHA.",
             )
         _materialize_tree_closure(store, repo_path, resolved_sha, env)
         return resolved_sha
@@ -341,7 +403,9 @@ def capture_tree(
     repo_path = Path(repo_info["path"])
     index_path = _work_index_path(store, "cap", scope=scope)
     env = private_git_env(store, repo_info, index_path)
-    filter_args = _repo_filter_disable_args(repo_path, env)
+    filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
+    excludes_file = _resolve_global_excludes_file()
+    excludes_args = ["-c", f"core.excludesFile={excludes_file}"] if excludes_file else []
     orig_index = Path(repo_info["git_dir"]) / "index"
 
     try:
@@ -366,7 +430,7 @@ def capture_tree(
             *exclude_specs,
             env=env,
             timeout=180,
-            extra_config=filter_args,
+            extra_config=[*excludes_args, *filter_args],
         )
         if r_add.returncode != 0:
             raise StorageError("GIT_CAPTURE_FAILED", f"git add failed: {r_add.stderr.strip()}")
@@ -504,6 +568,10 @@ def diff_trees(
         index_path.unlink(missing_ok=True)
 
 
+def _checkout_owner_marker(target: Path) -> Path:
+    return target.parent / f".{target.name}.docket-owner"
+
+
 def export_checkout(
     store: DocketStore,
     repo_info: dict[str, str],
@@ -543,20 +611,41 @@ def export_checkout(
             "INVALID_CHECKOUT_DEST",
             f"Checkout destination {target} cannot be inside source repository or project tree.",
         )
-    if target.exists() and not (allow_managed_replace and is_managed):
-        raise ValidationError(
-            "DEST_ALREADY_EXISTS",
-            f"Checkout destination {target} already exists; choose a new directory path.",
-        )
+
+    managed_replace = bool(allow_managed_replace and is_managed)
+    owner_marker = _checkout_owner_marker(target)
+    if managed_replace:
+        if target.exists() and not owner_marker.is_file():
+            raise ValidationError(
+                "DEST_ALREADY_EXISTS",
+                f"Managed checkout destination {target} exists without Docket ownership marker; refusing overwrite.",
+            )
+    else:
+        if target.exists():
+            raise ValidationError(
+                "DEST_ALREADY_EXISTS",
+                f"Checkout destination {target} already exists; choose a new directory path.",
+            )
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    reserved_explicit = False
+    if not managed_replace:
+        try:
+            os.mkdir(target, mode=0o700)
+            reserved_explicit = True
+        except FileExistsError as exc:
+            raise ValidationError(
+                "DEST_ALREADY_EXISTS",
+                f"Checkout destination {target} already exists; choose a new directory path.",
+            ) from exc
+
     staging = target.parent / f".docket-exp-{new_id()}"
     staging.mkdir(mode=0o700)
     os.chmod(staging, 0o700)
 
     index_path = _work_index_path(store, "exp", scope=scope)
     env = private_git_env(store, repo_info, index_path)
-    filter_args = _repo_filter_disable_args(repo_path, env)
+    filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
     backup: Path | None = None
     try:
         r_read = _run_git(repo_path, "read-tree", tree_sha, env=env, extra_config=filter_args)
@@ -578,7 +667,7 @@ def export_checkout(
             )
 
         if symlink_deps:
-            for dep_name in READONLY_DEP_DIRS:
+            for dep_name in SHARED_DEP_DIRS:
                 src_dep = repo_path / dep_name
                 dst_dep = staging / dep_name
                 if not src_dep.is_dir() or dst_dep.exists() or dst_dep.is_symlink():
@@ -590,14 +679,41 @@ def export_checkout(
                     continue
                 dst_dep.symlink_to(resolved_src)
 
-        if target.exists():
-            backup = target.parent / f".docket-bak-{new_id()}"
-            os.replace(target, backup)
-        os.replace(staging, target)
+        if managed_replace:
+            if target.exists():
+                if not owner_marker.is_file():
+                    raise ValidationError(
+                        "DEST_ALREADY_EXISTS",
+                        f"Managed checkout destination {target} exists without Docket ownership marker; refusing overwrite.",
+                    )
+                backup = target.parent / f".docket-bak-{new_id()}"
+                os.replace(target, backup)
+            os.replace(staging, target)
+            atomic_write_bytes(
+                owner_marker,
+                (json.dumps({"docket_managed": True, "name": target.name, "tree_sha": tree_sha}) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        else:
+            try:
+                os.rename(staging, target)
+                reserved_explicit = False
+            except OSError as exc:
+                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR}:
+                    raise ValidationError(
+                        "DEST_ALREADY_EXISTS",
+                        f"Checkout destination {target} was populated concurrently; refusing overwrite.",
+                    ) from exc
+                raise
     except BaseException:
         if backup is not None and backup.exists() and not target.exists():
             try:
                 os.replace(backup, target)
+            except OSError:
+                pass
+        if reserved_explicit:
+            try:
+                target.rmdir()
             except OSError:
                 pass
         shutil.rmtree(staging, ignore_errors=True)

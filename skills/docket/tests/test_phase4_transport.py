@@ -386,7 +386,7 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertIn("--project", fake.prompts[0][1])
 
         # Verify spawn and discuss prompts include their exact actionable CLI commands
-        sb = self.collab.create_spawn_batch(
+        self.collab.create_spawn_batch(
             "planner",
             workers=[{"worker_name": "spw-a", "harness": "codex", "brief": "Inspect calc"}],
         )
@@ -502,7 +502,7 @@ class Phase4TransportTests(unittest.TestCase):
                 )
             return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
 
-        sb = self.collab.create_spawn_batch(
+        self.collab.create_spawn_batch(
             "planner",
             workers=[{"worker_name": "blk-w1", "harness": "claude", "brief": "Wait on trust"}],
         )
