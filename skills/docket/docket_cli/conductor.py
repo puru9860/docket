@@ -188,6 +188,21 @@ class Conductor:
 
         shares_planner = ses["role"] == "planner"
         split_key = f"docket_split_pane:{session_id}:{generation}"
+        is_docket_split = bool(pane_id) and (self.store.get_meta(split_key) == pane_id)
+        split_here = False
+
+        def _cleanup_superseded_split() -> None:
+            if (is_docket_split or split_here) and pane_id:
+                try:
+                    self.herdr.close_pane(pane_id)
+                except HerdrError:
+                    pass
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        "DELETE FROM schema_meta WHERE key = ? AND value = ?",
+                        (split_key, pane_id),
+                    )
+
         try:
             existing_info: dict[str, Any] = {}
             if pane_id:
@@ -217,20 +232,27 @@ class Conductor:
                             ).fetchone()
                             is not None
                         )
-                if not existing_info and not shares_planner:
+                if not existing_info and (not shares_planner or is_docket_split):
                     try:
                         live_panes = {str(p.get("pane_id") or "").strip() for p in self.herdr.list_panes()}
                         if pane_id not in live_panes:
-                            pane_id = ""
+                            cleared_pid = pane_id
                             with self.store.write_tx() as conn:
                                 if self._lease_holder_matches(conn, lease_key, claim_id):
                                     conn.execute(
                                         """
                                         UPDATE sessions SET pane_id = NULL, updated_at = ?
-                                        WHERE session_id = ? AND generation = ? AND status NOT IN ('retired', 'closed')
+                                        WHERE session_id = ? AND generation = ? AND pane_id = ?
+                                          AND status NOT IN ('retired', 'closed')
                                         """,
-                                        (utc_now(), session_id, generation),
+                                        (utc_now(), session_id, generation, cleared_pid),
                                     )
+                                    conn.execute(
+                                        "DELETE FROM schema_meta WHERE key = ? AND value = ?",
+                                        (split_key, cleared_pid),
+                                    )
+                            pane_id = ""
+                            is_docket_split = False
                     except HerdrError:
                         pass
 
@@ -338,6 +360,8 @@ class Conductor:
                             )
                         ),
                     }
+                is_docket_split = True
+                split_here = True
 
             if not existing_info:
                 try:
@@ -348,7 +372,30 @@ class Conductor:
                 except HerdrError:
                     existing_info = {}
 
-            is_docket_split = bool(pane_id) and (self.store.get_meta(split_key) == pane_id)
+            with self.store.read_tx() as conn:
+                ses_chk = conn.execute(
+                    "SELECT pane_id, status, generation FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            if (
+                ses_chk is None
+                or ses_chk["status"] in {"retired", "closed"}
+                or int(ses_chk["generation"]) != generation
+                or str(ses_chk["pane_id"] or "").strip() != pane_id
+            ):
+                _cleanup_superseded_split()
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": "",
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "deferred": True,
+                    "error": "session rebound concurrently before start",
+                }
+
+            is_docket_split = split_here or (bool(pane_id) and (self.store.get_meta(split_key) == pane_id))
             if existing_info:
                 cur_status = _agent_status_str(existing_info)
                 if cur_status == "blocked":
@@ -381,6 +428,28 @@ class Conductor:
                     "error": "planner pane agent not reachable via herdr",
                 }
             else:
+                with self.store.read_tx() as conn:
+                    ses_pre = conn.execute(
+                        "SELECT pane_id, status, generation FROM sessions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                if (
+                    ses_pre is None
+                    or ses_pre["status"] in {"retired", "closed"}
+                    or int(ses_pre["generation"]) != generation
+                    or str(ses_pre["pane_id"] or "").strip() != pane_id
+                ):
+                    _cleanup_superseded_split()
+                    return {
+                        "session_id": session_id,
+                        "agent_name": agent_name,
+                        "pane_id": "",
+                        "harness": harness,
+                        "model": model,
+                        "ready": False,
+                        "deferred": True,
+                        "error": "session rebound concurrently before start",
+                    }
                 launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
                 if on_progress is not None:
                     on_progress()
@@ -476,6 +545,8 @@ class Conductor:
                     if upd_act.rowcount == 0:
                         rebound = True
             if lease_lost or rebound:
+                if rebound:
+                    _cleanup_superseded_split()
                 return {
                     "session_id": session_id,
                     "agent_name": agent_name,
@@ -487,12 +558,26 @@ class Conductor:
                     "error": "launch lease lost before activation" if lease_lost else "session rebound concurrently during launch",
                 }
 
-            register_session_hook(
+            reg_res = register_session_hook(
                 self.store,
                 session_id=session_id,
                 harness_session_ref=harness_ref,
                 state_dir=self.state_dir,
+                expected_generation=generation,
+                expected_pane_id=pane_id,
             )
+            if isinstance(reg_res, dict) and reg_res.get("skipped"):
+                _cleanup_superseded_split()
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": "",
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "deferred": True,
+                    "error": "session rebound before hook registration",
+                }
             return {
                 "session_id": session_id,
                 "agent_name": agent_name,
@@ -930,11 +1015,7 @@ class Conductor:
                                             cur_obj = p_obj
                                     except ValueError:
                                         cur_obj = {}
-                                now_rc = time.time()
-                                if (
-                                    int(cur_obj.get("attempts", 0)) == att_so_far
-                                    and float(cur_obj.get("claim_expires_at", 0.0)) <= now_rc
-                                ):
+                                if cur_obj == r_state:
                                     if _pane_still_reapable(conn, pid):
                                         conn.execute(
                                             """
@@ -954,11 +1035,7 @@ class Conductor:
                                     cur_obj = json.loads(str(cur_row["value"]))
                                 except ValueError:
                                     cur_obj = {}
-                                if (
-                                    isinstance(cur_obj, dict)
-                                    and int(cur_obj.get("attempts", 0)) == att_so_far
-                                    and float(cur_obj.get("claim_expires_at", 0.0)) <= time.time()
-                                ):
+                                if cur_obj == r_state:
                                     cur_obj["next_retry_at"] = time.time() + max(self.nudge_backoff_s, 1.0)
                                     conn.execute("UPDATE schema_meta SET value = ? WHERE key = ?", (json.dumps(cur_obj), meta_key))
                     reap_blocked.append(

@@ -18,6 +18,7 @@ from .common import (
     ensure_private_dir,
     new_id,
     run_workdir_lock,
+    safe_remove_verified_dir,
     utc_now,
     verify_managed_checkout_identity,
 )
@@ -672,25 +673,74 @@ def export_checkout(
             f"Explicit checkout destination {target} cannot be inside Docket's managed work directory.",
         )
 
+    def _ensure_active_run() -> None:
+        if not managed_replace:
+            return
+        assert scope is not None
+        with store.read_tx() as conn:
+            run_row = conn.execute("SELECT status FROM runs WHERE run_id = ?", (scope,)).fetchone()
+            if run_row is not None and run_row["status"] != "active":
+                raise ConflictError(
+                    "RUN_NOT_ACTIVE",
+                    f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
+                )
+
+    def _reconcile_pending_publish() -> None:
+        if not managed_replace:
+            return
+        assert scope is not None
+        pend = store.get_pending_checkout(scope, target.name)
+        if not pend:
+            return
+        cur_rec = store.get_managed_checkout(scope, target.name)
+        new_rec = pend.get("new") if isinstance(pend.get("new"), dict) else None
+        old_rec = pend.get("old") if isinstance(pend.get("old"), dict) else None
+        bak_name = str(pend.get("backup_name") or "").strip() or None
+        bak_path = (target.parent / bak_name) if bak_name else None
+        rec_errs: list[str] = []
+        committed = (
+            isinstance(cur_rec, dict)
+            and isinstance(new_rec, dict)
+            and bool(new_rec.get("nonce"))
+            and cur_rec.get("nonce") == new_rec.get("nonce")
+        )
+        if committed:
+            if bak_path is not None and bak_path.is_dir() and not bak_path.is_symlink():
+                safe_remove_verified_dir(
+                    bak_path, old_rec, expected_run_id=scope, expected_name=target.name, errors=rec_errs
+                )
+            if not (bak_path is not None and bak_path.exists()):
+                store.clear_pending_checkout(scope, target.name)
+            return
+
+        if target.is_dir() and not target.is_symlink() and new_rec is not None:
+            safe_remove_verified_dir(
+                target, new_rec, expected_run_id=scope, expected_name=target.name, errors=rec_errs
+            )
+        if not target.exists() and not target.is_symlink() and bak_path is not None and bak_path.is_dir():
+            if verify_managed_checkout_identity(
+                bak_path, old_rec, expected_run_id=scope, expected_name=target.name
+            ):
+                try:
+                    os.rename(bak_path, target)
+                except OSError:
+                    pass
+        if not (bak_path is not None and bak_path.exists()):
+            store.clear_pending_checkout(scope, target.name)
+
     def _run_export() -> None:
-        if managed_replace:
-            assert scope is not None
-            with store.read_tx() as conn:
-                run_row = conn.execute(
-                    "SELECT status FROM runs WHERE run_id = ?", (scope,)
-                ).fetchone()
-                if run_row is not None and run_row["status"] != "active":
-                    raise ConflictError(
-                        "RUN_NOT_ACTIVE",
-                        f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
-                    )
+        _ensure_active_run()
+        _reconcile_pending_publish()
 
         target.parent.mkdir(parents=True, exist_ok=True)
         reserved_explicit = False
         index_path: Path | None = None
         staging: Path | None = None
         backup: Path | None = None
+        new_rec: dict[str, Any] | None = None
+        pending_written = False
         published_new = False
+        committed_new = False
         try:
             if not managed_replace:
                 try:
@@ -742,6 +792,7 @@ def export_checkout(
 
             if managed_replace:
                 assert scope is not None
+                _ensure_active_run()
                 owner_nonce = secrets.token_hex(16)
                 marker_path = staging / CHECKOUT_NONCE_RELPATH
                 if marker_path.parent.is_symlink() or (marker_path.parent.exists() and not marker_path.parent.is_dir()):
@@ -771,6 +822,14 @@ def export_checkout(
                     ).encode("utf-8"),
                     mode=0o600,
                 )
+                st_stg = os.lstat(staging)
+                new_rec = {
+                    "dev": st_stg.st_dev,
+                    "ino": st_stg.st_ino,
+                    "tree_sha": tree_sha,
+                    "nonce": owner_nonce,
+                }
+                old_rec = store.get_managed_checkout(scope, target.name)
                 if target.is_symlink() or target.exists():
                     if target.is_symlink():
                         raise ValidationError(
@@ -786,10 +845,7 @@ def export_checkout(
                             f"Could not stage existing destination {target} for ownership check: {exc}",
                         ) from exc
                     if not verify_managed_checkout_identity(
-                        cand_bak,
-                        store.get_managed_checkout(scope, target.name),
-                        expected_run_id=scope,
-                        expected_name=target.name,
+                        cand_bak, old_rec, expected_run_id=scope, expected_name=target.name
                     ):
                         restored = False
                         try:
@@ -807,10 +863,21 @@ def export_checkout(
                             f"Managed checkout destination {target} exists without Docket ownership record; {detail}",
                         )
                     backup = cand_bak
+                store.set_pending_checkout(
+                    scope,
+                    target.name,
+                    {
+                        "new": new_rec,
+                        "old": old_rec,
+                        "backup_name": backup.name if backup is not None else None,
+                    },
+                )
+                pending_written = True
                 os.replace(staging, target)
                 published_new = True
                 st = os.lstat(target)
                 store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha, owner_nonce)
+                committed_new = True
             else:
                 try:
                     os.rename(staging, target)
@@ -823,32 +890,53 @@ def export_checkout(
                         ) from exc
                     raise
         except BaseException:
-            if published_new:
-                failed_pub = target.parent / f".docket-exp-failed-{new_id()}"
-                try:
-                    if target.is_dir() and not target.is_symlink():
-                        os.replace(target, failed_pub)
+            committed_in_db = bool(committed_new)
+            if not committed_in_db and published_new and scope and new_rec is not None:
+                cur_db = store.get_managed_checkout(scope, target.name)
+                committed_in_db = (
+                    isinstance(cur_db, dict) and cur_db.get("nonce") == new_rec.get("nonce")
+                )
+            if committed_in_db:
+                if backup is not None and backup.exists() and scope:
+                    safe_remove_verified_dir(
+                        backup, old_rec, expected_run_id=scope, expected_name=target.name, errors=[]
+                    )
+                if pending_written and scope and not (backup is not None and backup.exists()):
+                    store.clear_pending_checkout(scope, target.name)
+            elif published_new and scope and new_rec is not None:
+                rb_errs: list[str] = []
+                removed_pub = safe_remove_verified_dir(
+                    target, new_rec, expected_run_id=scope, expected_name=target.name, errors=rb_errs
+                )
+                if removed_pub or not target.exists():
                     if backup is not None and backup.exists() and not target.exists():
+                        try:
+                            os.replace(backup, target)
+                        except OSError:
+                            pass
+                    if pending_written and not (backup is not None and backup.exists()):
+                        store.clear_pending_checkout(scope, target.name)
+            else:
+                if backup is not None and backup.exists() and not target.exists():
+                    try:
                         os.replace(backup, target)
-                except OSError:
-                    pass
-                shutil.rmtree(failed_pub, ignore_errors=True)
-            elif backup is not None and backup.exists() and not target.exists():
-                try:
-                    os.replace(backup, target)
-                except OSError:
-                    pass
+                    except OSError:
+                        pass
+                if pending_written and scope and not (backup is not None and backup.exists()):
+                    store.clear_pending_checkout(scope, target.name)
             if reserved_explicit:
                 try:
                     target.rmdir()
                 except OSError:
                     pass
-            if staging is not None:
+            if staging is not None and not published_new:
                 shutil.rmtree(staging, ignore_errors=True)
             raise
         else:
             if backup is not None and backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
+            if pending_written and scope:
+                store.clear_pending_checkout(scope, target.name)
         finally:
             if index_path is not None:
                 index_path.unlink(missing_ok=True)

@@ -1198,3 +1198,46 @@ class DocketStore:
                         "DELETE FROM schema_meta WHERE key = ?",
                         (f"managed_checkout:{run_id}:{name}",),
                     )
+
+    def set_pending_checkout(self, run_id: str, name: str, intent: dict[str, Any]) -> None:
+        """Persist pre-publish checkout ownership intent under schema_meta for crash recovery."""
+        self.set_meta(f"pending_checkout:{run_id}:{name}", canonical_json(intent))
+
+    def get_pending_checkout(self, run_id: str, name: str) -> dict[str, Any] | None:
+        """Return any pending checkout publish intent for (run_id, name)."""
+        raw = self.get_meta(f"pending_checkout:{run_id}:{name}")
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def get_pending_checkouts(self, run_id: str) -> dict[str, dict[str, Any]]:
+        """Return all pending checkout publish intents keyed by directory name for run_id."""
+        prefix = f"pending_checkout:{run_id}:"
+        with self.read_tx() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key LIKE ?",
+                (f"{prefix}%",),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            k = str(row["key"])
+            name = k[len(prefix) :]
+            try:
+                val = json.loads(str(row["value"]))
+            except ValueError:
+                continue
+            if isinstance(val, dict):
+                out[name] = val
+        return out
+
+    def clear_pending_checkout(self, run_id: str, name: str) -> None:
+        """Delete any pending checkout publish intent for (run_id, name)."""
+        with self.write_tx() as conn:
+            conn.execute(
+                "DELETE FROM schema_meta WHERE key = ?",
+                (f"pending_checkout:{run_id}:{name}",),
+            )

@@ -3845,6 +3845,8 @@ class DocketEngine:
                 self.store.data_root,
                 run_id,
                 load_managed_records=lambda: self.store.get_managed_checkouts(run_id),
+                load_pending_checkouts=lambda: self.store.get_pending_checkouts(run_id),
+                clear_pending_checkout=lambda name: self.store.clear_pending_checkout(run_id, name),
             )
             removed_names = list(c_res.pop("removed_managed_names", []))
             if removed_names:
@@ -3960,6 +3962,8 @@ class DocketEngine:
                 self.store.data_root,
                 run_id,
                 load_managed_records=lambda: self.store.get_managed_checkouts(run_id),
+                load_pending_checkouts=lambda: self.store.get_pending_checkouts(run_id),
+                clear_pending_checkout=lambda name: self.store.clear_pending_checkout(run_id, name),
             )
             removed_names = list(c_res.pop("removed_managed_names", []))
             if removed_names:

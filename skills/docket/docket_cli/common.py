@@ -188,12 +188,53 @@ def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
     return not target.exists()
 
 
+def safe_remove_verified_dir(
+    target: Path,
+    recs: list[dict[str, Any] | None] | dict[str, Any] | None,
+    *,
+    expected_run_id: str,
+    expected_name: str,
+    errors: list[str],
+) -> bool:
+    """Rename target to a private quarantine dir, validate against recs, and delete only if verified."""
+    if target.is_symlink() or not target.is_dir():
+        return False
+    cand_recs = recs if isinstance(recs, list) else [recs]
+    valid_recs = [
+        r for r in cand_recs if isinstance(r, dict) and isinstance(r.get("nonce"), str) and str(r.get("nonce") or "").strip()
+    ]
+    if not valid_recs:
+        return False
+    quarantine = target.parent / f".docket-rm-{new_id()}"
+    try:
+        os.rename(target, quarantine)
+    except OSError as exc:
+        errors.append(f"{target}: rename before validation failed: {exc}")
+        return False
+    matched = any(
+        verify_managed_checkout_identity(quarantine, rec, expected_run_id=expected_run_id, expected_name=expected_name)
+        for rec in valid_recs
+    )
+    if not matched:
+        try:
+            os.rename(quarantine, target)
+            errors.append(f"{target}: managed checkout failed ownership verification; preserved directory")
+        except OSError as exc:
+            errors.append(
+                f"{target}: ownership check failed after move; preserved directory at {quarantine}: {exc}"
+            )
+        return False
+    return _remove_dir_tree(quarantine, errors)
+
+
 def cleanup_run_workdirs(
     data_root: Path,
     run_id: str,
     *,
     managed_records: dict[str, dict[str, Any]] | None = None,
     load_managed_records: Any = None,
+    load_pending_checkouts: Any = None,
+    clear_pending_checkout: Any = None,
 ) -> dict[str, Any]:
     """Remove Docket-owned managed checkout exports (move-then-validate under lock) and run work dir."""
     errors: list[str] = []
@@ -202,6 +243,7 @@ def cleanup_run_workdirs(
     removed_work = False
 
     with run_workdir_lock(data_root, run_id):
+        pending = load_pending_checkouts() if load_pending_checkouts is not None else {}
         records = load_managed_records() if load_managed_records is not None else (managed_records or {})
         checkouts_root = data_root / "checkouts"
         work_root = data_root / "work"
@@ -213,8 +255,52 @@ def cleanup_run_workdirs(
             if chk_dir.is_symlink():
                 errors.append(f"{chk_dir}: symlinked run checkout directory skipped")
             elif chk_dir.is_dir():
+                handled_names: set[str] = set()
+                handled_backups: set[str] = set()
+                for name, intent in sorted(pending.items()):
+                    if not isinstance(intent, dict):
+                        continue
+                    new_rec = intent.get("new") if isinstance(intent.get("new"), dict) else None
+                    old_rec = intent.get("old") if isinstance(intent.get("old"), dict) else None
+                    bak_name = str(intent.get("backup_name") or "").strip() or None
+                    target_path = chk_dir / name
+                    target_ok = True
+                    if target_path.is_dir() and not target_path.is_symlink():
+                        handled_names.add(name)
+                        if safe_remove_verified_dir(
+                            target_path,
+                            [new_rec, old_rec],
+                            expected_run_id=run_id,
+                            expected_name=name,
+                            errors=errors,
+                        ):
+                            removed_checkout = True
+                            removed_managed_names.append(name)
+                        else:
+                            target_ok = False
+                    bak_ok = True
+                    if bak_name:
+                        bak_path = chk_dir / bak_name
+                        if bak_path.is_dir() and not bak_path.is_symlink():
+                            handled_backups.add(bak_name)
+                            if safe_remove_verified_dir(
+                                bak_path,
+                                [old_rec],
+                                expected_run_id=run_id,
+                                expected_name=name,
+                                errors=errors,
+                            ):
+                                removed_checkout = True
+                            else:
+                                bak_ok = False
+                    if clear_pending_checkout is not None and target_ok and bak_ok:
+                        if not target_path.exists() and (not bak_name or not (chk_dir / bak_name).exists()):
+                            clear_pending_checkout(name)
+
                 for child in sorted(chk_dir.iterdir()):
                     if child.is_symlink():
+                        continue
+                    if child.name in handled_names or child.name in handled_backups:
                         continue
                     if child.name.startswith((".docket-rm-", ".docket-bak-", ".docket-exp-")):
                         errors.append(
@@ -236,23 +322,9 @@ def cleanup_run_workdirs(
                     rec = records.get(child.name)
                     if not isinstance(rec, dict) or not isinstance(rec.get("nonce"), str) or not str(rec.get("nonce") or "").strip():
                         continue
-                    quarantine = chk_dir / f".docket-rm-{new_id()}"
-                    try:
-                        os.rename(child, quarantine)
-                    except OSError as exc:
-                        errors.append(f"{child}: rename before validation failed: {exc}")
-                        continue
-                    if not verify_managed_checkout_identity(
-                        quarantine, rec, expected_run_id=run_id, expected_name=child.name
+                    if safe_remove_verified_dir(
+                        child, rec, expected_run_id=run_id, expected_name=child.name, errors=errors
                     ):
-                        try:
-                            os.rename(quarantine, child)
-                        except OSError as exc:
-                            errors.append(
-                                f"{child}: ownership check failed after move; preserved directory at {quarantine}: {exc}"
-                            )
-                        continue
-                    if _remove_dir_tree(quarantine, errors):
                         removed_checkout = True
                         removed_managed_names.append(child.name)
                 try:

@@ -84,6 +84,8 @@ def register_session_hook(
     pane_id: str | None = None,
     harness_session_ref: str | None = None,
     state_dir: Path | str | None = None,
+    expected_generation: int | None = None,
+    expected_pane_id: str | None = None,
 ) -> dict[str, Any]:
     """Bind a Docket session (creating a planner session if needed) for Stop-hook routing."""
     clean_ref = (harness_session_ref or "").strip() or None
@@ -96,6 +98,13 @@ def register_session_hook(
             ).fetchone()
             if ses is None:
                 raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
+            if expected_generation is not None or expected_pane_id is not None:
+                if ses["status"] in {"retired", "closed"}:
+                    return {"skipped": True, "reason": "session_inactive", "session_id": session_id}
+                if expected_generation is not None and int(ses["generation"]) != int(expected_generation):
+                    return {"skipped": True, "reason": "session_generation_changed", "session_id": session_id}
+                if expected_pane_id is not None and str(ses["pane_id"] or "").strip() != str(expected_pane_id).strip():
+                    return {"skipped": True, "reason": "session_binding_changed", "session_id": session_id}
             old_ref = str(ses["harness_session_ref"] or "").strip() or None
             if clean_ref:
                 conn.execute(
@@ -103,9 +112,15 @@ def register_session_hook(
                     (clean_ref, now, session_id),
                 )
             if pane_id and pane_id.strip():
+                clean_pane = pane_id.strip()
                 conn.execute(
                     "UPDATE sessions SET pane_id = ?, updated_at = ? WHERE session_id = ?",
-                    (pane_id.strip(), now, session_id),
+                    (clean_pane, now, session_id),
+                )
+                split_key = f"docket_split_pane:{session_id}:{int(ses['generation'])}"
+                conn.execute(
+                    "DELETE FROM schema_meta WHERE key = ? AND value != ?",
+                    (split_key, clean_pane),
                 )
             ses = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -160,6 +175,7 @@ def register_session_hook(
                 session_id = str(ses["session_id"])
                 planner_hname = f"planner-{session_id[-6:].lower()}"
                 old_ref = str(ses["harness_session_ref"] or "").strip() or None
+                clean_pane = (pane_id or "").strip() or None
                 conn.execute(
                     """
                     UPDATE sessions
@@ -169,8 +185,14 @@ def register_session_hook(
                         updated_at = ?
                     WHERE session_id = ?
                     """,
-                    (clean_ref, (pane_id or "").strip() or None, planner_hname, now, session_id),
+                    (clean_ref, clean_pane, planner_hname, now, session_id),
                 )
+                if clean_pane:
+                    split_key = f"docket_split_pane:{session_id}:{int(ses['generation'])}"
+                    conn.execute(
+                        "DELETE FROM schema_meta WHERE key = ? AND value != ?",
+                        (split_key, clean_pane),
+                    )
             ses = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()

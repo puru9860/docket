@@ -3304,6 +3304,348 @@ class V2HardeningTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = 'ses_rf'").fetchone()["pane_id"], "w9:pRF")
         self.assertIn("other_reaper", st.get_meta("reap_state:w9:pRF") or "")
 
+    def test_round10_checkout_crash_recovery_replace_and_first_export(self) -> None:
+        proj = self.root / "proj_r10_crash"
+        proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+        (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=proj, check=True)
+
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        # 1. Replace export killed via os._exit(9) after os.replace and before register_managed_checkout
+        for mode in ("reexport", "cancel"):
+            r = eng.create_run("planner", title=f"C-{mode}", goal="C", role_mode="2-role", repo_root=str(proj))
+            eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+            (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+            eng.draft_contract("planner", r["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+            eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+            b1 = eng.export_milestone_checkout(run_id=r["run_id"], milestone_ref="M1", which="baseline")
+            b_path = Path(b1["checkout_path"])
+            (proj / "app.py").write_text("v = 2\n", encoding="utf-8")
+            cap2 = capture_tree(st, proj, scope=r["run_id"])
+            script = (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(SKILL_DIR)!r})\n"
+                "from docket_cli.storage import DocketStore\n"
+                "from docket_cli.evidence import export_checkout, inspect_repo\n"
+                f"st = DocketStore(Path({str(proj)!r}))\n"
+                "st.register_managed_checkout = lambda *a, **k: os._exit(9)\n"
+                f"export_checkout(st, inspect_repo(Path({str(proj)!r})), {cap2['tree_sha']!r}, Path({str(b_path)!r}), allow_managed_replace=True, scope={r['run_id']!r})\n"
+            )
+            env = {**os.environ, "PYTHONPYCACHEPREFIX": str(self.root / "pyc")}
+            proc = subprocess.run([sys.executable, "-B", "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, -9 if os.name != "nt" and proc.returncode < 0 else proc.returncode, proc.stderr)
+            self.assertEqual(proc.returncode, 9, proc.stderr)
+            self.assertEqual((b_path / "app.py").read_text(encoding="utf-8"), "v = 2\n")
+            if mode == "reexport":
+                export_checkout(st, inspect_repo(proj), cap2["tree_sha"], b_path, allow_managed_replace=True, scope=r["run_id"])
+                self.assertEqual((b_path / "app.py").read_text(encoding="utf-8"), "v = 2\n")
+                self.assertEqual(st.get_managed_checkout(r["run_id"], b_path.name)["tree_sha"], cap2["tree_sha"])
+                self.assertEqual(eng.cancel_run("planner", r["run_id"], reason="done", user_instruction="x")["cleanup"]["removed_checkout"], True)
+                self.assertFalse(b_path.exists())
+            else:
+                cr = eng.cancel_run("planner", r["run_id"], reason="done", user_instruction="x")
+                self.assertTrue(cr["cleanup"]["removed_checkout"])
+                self.assertEqual(cr["cleanup"]["errors"], [])
+                self.assertFalse((st.data_root / "checkouts" / r["run_id"]).exists())
+
+        # 2. First export killed via os._exit(9) after os.replace and before register_managed_checkout
+        r_first = eng.create_run("planner", title="First", goal="First", role_mode="2-role", repo_root=str(proj))
+        cap_f = capture_tree(st, proj, scope=r_first["run_id"])
+        f_path = st.data_root / "checkouts" / r_first["run_id"] / "M1-r0-baseline"
+        f_script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(SKILL_DIR)!r})\n"
+            "from docket_cli.storage import DocketStore\n"
+            "from docket_cli.evidence import export_checkout, inspect_repo\n"
+            f"st = DocketStore(Path({str(proj)!r}))\n"
+            "st.register_managed_checkout = lambda *a, **k: os._exit(9)\n"
+            f"export_checkout(st, inspect_repo(Path({str(proj)!r})), {cap_f['tree_sha']!r}, Path({str(f_path)!r}), allow_managed_replace=True, scope={r_first['run_id']!r})\n"
+        )
+        proc_f = subprocess.run([sys.executable, "-B", "-c", f_script], env={**os.environ, "PYTHONPYCACHEPREFIX": str(self.root / "pyc")}, capture_output=True, text=True)
+        self.assertEqual(proc_f.returncode, 9, proc_f.stderr)
+        self.assertTrue(f_path.is_dir())
+        export_checkout(st, inspect_repo(proj), cap_f["tree_sha"], f_path, allow_managed_replace=True, scope=r_first["run_id"])
+        c_f = eng.cancel_run("planner", r_first["run_id"], reason="done", user_instruction="x")
+        self.assertTrue(c_f["cleanup"]["removed_checkout"])
+        self.assertFalse(f_path.exists())
+
+        # 3. KeyboardInterrupt AFTER register_managed_checkout commits keeps new tree & cleans backup
+        r_kb = eng.create_run("planner", title="KB", goal="KB", role_mode="2-role", repo_root=str(proj))
+        (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+        cap_k1 = capture_tree(st, proj, scope=r_kb["run_id"])
+        kb_path = st.data_root / "checkouts" / r_kb["run_id"] / "baseline"
+        export_checkout(st, inspect_repo(proj), cap_k1["tree_sha"], kb_path, allow_managed_replace=True, scope=r_kb["run_id"])
+        (proj / "app.py").write_text("v = 3\n", encoding="utf-8")
+        cap_k2 = capture_tree(st, proj, scope=r_kb["run_id"])
+        orig_reg = st.register_managed_checkout
+
+        def commit_then_kb(*args: object, **kwargs: object) -> None:
+            orig_reg(*args, **kwargs)  # type: ignore[arg-type]
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(st, "register_managed_checkout", side_effect=commit_then_kb):
+            with self.assertRaises(KeyboardInterrupt):
+                export_checkout(st, inspect_repo(proj), cap_k2["tree_sha"], kb_path, allow_managed_replace=True, scope=r_kb["run_id"])
+        self.assertEqual((kb_path / "app.py").read_text(encoding="utf-8"), "v = 3\n")
+        self.assertEqual(st.get_managed_checkout(r_kb["run_id"], kb_path.name)["tree_sha"], cap_k2["tree_sha"])
+        export_checkout(st, inspect_repo(proj), cap_k2["tree_sha"], kb_path, allow_managed_replace=True, scope=r_kb["run_id"])
+
+    def test_round10_checkout_rollback_preserves_unrelated_dir_and_cancel_mid_stage(self) -> None:
+        from docket_cli.common import cleanup_run_workdirs
+
+        proj = self.root / "proj_r10_rb"
+        proj.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=proj, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+        (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=proj, check=True)
+
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="RB", goal="RB", role_mode="2-role", repo_root=str(proj))
+        cap1 = capture_tree(st, proj, scope=r["run_id"])
+        t_dir = st.data_root / "checkouts" / r["run_id"] / "baseline"
+        export_checkout(st, inspect_repo(proj), cap1["tree_sha"], t_dir, allow_managed_replace=True, scope=r["run_id"])
+
+        # R9-2: Swapping an unrelated dir at t_dir right before registration failure must preserve it
+        moved_new = self.root / "moved_new"
+
+        def swap_during_reg(*_args: object, **_kwargs: object) -> None:
+            shutil.move(str(t_dir), str(moved_new))
+            t_dir.mkdir(parents=True)
+            (t_dir / "user_notes.txt").write_text("keep me", encoding="utf-8")
+            raise RuntimeError("db err")
+
+        with mock.patch.object(st, "register_managed_checkout", side_effect=swap_during_reg):
+            with self.assertRaises(RuntimeError):
+                export_checkout(st, inspect_repo(proj), cap1["tree_sha"], t_dir, allow_managed_replace=True, scope=r["run_id"])
+        self.assertEqual((t_dir / "user_notes.txt").read_text(encoding="utf-8"), "keep me")
+        # Recorded checkout failing ownership check surfaces non-empty error on cleanup
+        c_err = cleanup_run_workdirs(
+            st.data_root, r["run_id"],
+            load_managed_records=lambda: st.get_managed_checkouts(r["run_id"]),
+        )
+        self.assertTrue(any("ownership verification" in e for e in c_err["errors"]))
+        self.assertTrue((t_dir / "user_notes.txt").exists())
+
+        # R9-6: Cancelling run mid-staging blocks publication
+        r2 = eng.create_run("planner", title="MidStage", goal="MidStage", role_mode="2-role", repo_root=str(proj))
+        cap2 = capture_tree(st, proj, scope=r2["run_id"])
+        t2_dir = st.data_root / "checkouts" / r2["run_id"] / "baseline"
+        from docket_cli import evidence as ev_mod
+        orig_run_git = ev_mod._run_git
+
+        def cancel_on_chk(repo_p: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            res = orig_run_git(repo_p, *args, **kwargs)  # type: ignore[arg-type]
+            if args and args[0] == "checkout-index":
+                with st.write_tx() as conn:
+                    conn.execute("UPDATE runs SET status = 'cancelled' WHERE run_id = ?", (r2["run_id"],))
+            return res
+
+        with mock.patch("docket_cli.evidence._run_git", side_effect=cancel_on_chk):
+            with self.assertRaises(DocketError) as ctx_mid:
+                export_checkout(st, inspect_repo(proj), cap2["tree_sha"], t2_dir, allow_managed_replace=True, scope=r2["run_id"])
+        self.assertEqual(ctx_mid.exception.code, "RUN_NOT_ACTIVE")
+        self.assertFalse(t2_dir.exists())
+
+    def test_round10_registration_races_before_start_during_start_and_post_activation(self) -> None:
+        from docket_cli.wakes import hook_roots_dir
+        for race_point in ("before_start", "during_start", "post_activation"):
+            proj = self.root / f"proj_r10_reg_{race_point}"
+            proj.mkdir()
+            st = DocketStore(proj)
+            st.init_db()
+            st_dir = self.root / f"st_r10_{race_point}"
+            eng = DocketEngine(st)
+            r = eng.create_run("planner", title=f"Reg-{race_point}", goal="G", role_mode="2-role", planner_harness="claude")
+            reg = register_session_hook(st, role="planner", run_id=r["run_id"], harness_session_ref="nat-init", state_dir=st_dir)
+            sid = reg["session_id"]
+            with st.read_tx() as conn:
+                ses_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            closed: list[str] = []
+            started: list[str] = []
+
+            def race_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+                args = argv[1:]
+                if args[:2] == ["tab", "list"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+                if args[:2] == ["tab", "create"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+                if args[:2] == ["pane", "split"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:auto"}}}), "")
+                if args[:2] == ["pane", "close"]:
+                    closed.append(args[2])
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+                if args[:2] == ["agent", "get"]:
+                    if race_point == "before_start" and started == [] and args[2].startswith("planner-"):
+                        register_session_hook(st, session_id=sid, pane_id="w:manual", harness_session_ref="native-manual", state_dir=st_dir)
+                        return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                    if started:
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle", "pane_id": "w:auto", "agent_session": "native-auto"}}}), "")
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                if args[:2] == ["agent", "start"]:
+                    started.append(args[2])
+                    if race_point == "during_start":
+                        register_session_hook(st, session_id=sid, pane_id="w:manual", harness_session_ref="native-manual", state_dir=st_dir)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+            cond = Conductor(st, HerdrClient(proj, runner=race_runner), state_dir=st_dir)
+            if race_point == "post_activation":
+                orig_reg = register_session_hook
+
+                def hook_after_act(*args: object, **kwargs: object) -> dict[str, object]:
+                    if kwargs.get("expected_pane_id") == "w:auto":
+                        orig_reg(st, session_id=sid, pane_id="w:manual", harness_session_ref="native-manual", state_dir=st_dir)
+                    return orig_reg(*args, **kwargs)  # type: ignore[arg-type]
+
+                with mock.patch("docket_cli.conductor.register_session_hook", side_effect=hook_after_act):
+                    out = cond.ensure_session_pane(ses_row)
+            else:
+                out = cond.ensure_session_pane(ses_row)
+
+            self.assertTrue(out.get("deferred"), out)
+            self.assertIn("w:auto", closed)
+            if race_point == "before_start":
+                self.assertEqual(started, [])
+            with st.read_tx() as conn:
+                fin = conn.execute("SELECT pane_id, harness_session_ref FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                self.assertEqual(fin["pane_id"], "w:manual")
+                self.assertEqual(fin["harness_session_ref"], "native-manual")
+            self.assertTrue((hook_roots_dir(st_dir) / "native-manual.json").is_file())
+            self.assertFalse((hook_roots_dir(st_dir) / "native-auto.json").exists())
+
+    def test_round10_vanished_docket_planner_pane_reaper_cas_and_nonvacuous_presend_gate(self) -> None:
+        # R9-4: Vanished Docket-split planner pane is cleared via pane list and recovered via fresh split!
+        proj = self.root / "proj_r10_vanish"
+        proj.mkdir()
+        st = DocketStore(proj)
+        st.init_db()
+        st_dir = self.root / "st_r10_v"
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="Van", goal="Van", role_mode="2-role", planner_harness="claude")
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+        eng.submit_round("builder", r["run_id"], "M1", summary="OK")
+        eng.decide_round("reviewer", r["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK")
+        reg = register_session_hook(st, role="planner", run_id=r["run_id"], harness_session_ref="nat-v", state_dir=st_dir)
+        with st.write_tx() as conn:
+            ev_fin = st.emit_event(conn, "run", r["run_id"], "run.ready_to_finish", target_role="planner")
+
+        state_v = {"splits": 0, "vanish": False}
+        prompts_v: list[str] = []
+
+        def van_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                panes = [{"pane_id": "w:pNEW"}] if state_v["vanish"] else [{"pane_id": "w:pOLD"}]
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": panes}}), "")
+            if args[:2] == ["pane", "split"]:
+                state_v["splits"] += 1
+                pid = "w:pOLD" if state_v["splits"] == 1 else "w:pNEW"
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": pid}}}), "")
+            if args[:2] == ["agent", "start"]:
+                if not state_v["vanish"]:
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "boot"}}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            if args[:2] == ["agent", "get"]:
+                if state_v["vanish"] and state_v["splits"] >= 2:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle", "pane_id": "w:pNEW"}}}), "")
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            if args[:2] == ["agent", "prompt"]:
+                prompts_v.append(args[3])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond_v = Conductor(st, HerdrClient(proj, runner=van_runner), state_dir=st_dir, nudge_backoff_s=0.0, max_nudge_attempts=4)
+        cond_v.step(after_event_id=ev_fin - 1, auto_launch=True)  # splits w:pOLD and fails start
+        state_v["vanish"] = True
+        cond_v.step(after_event_id=ev_fin - 1, auto_launch=True)  # clears vanished w:pOLD, splits w:pNEW, prompts!
+        self.assertEqual(state_v["splits"], 2)
+        self.assertEqual(len(prompts_v), 1)
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = ?", (reg["session_id"],)).fetchone()["pane_id"], "w:pNEW")
+
+        # R9-5: Capped reaper reconciliation does not clobber newer schema_meta state!
+        with st.write_tx() as conn:
+            conn.execute("INSERT INTO sessions (session_id, workflow_kind, workflow_id, role, agent_name, pane_id, generation, status, created_at, updated_at) VALUES ('ses_r95', 'run', ?, 'builder', 'b95', 'w9:p95', 1, 'retired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (r["run_id"],))
+        st.set_meta("reap_state:w9:p95", json.dumps({"attempts": 2, "next_retry_at": 0.0, "error": "err", "claim_holder": "", "claim_expires_at": 0.0}))
+
+        def r95_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            if argv[1:3] == ["pane", "list"]:
+                st.set_meta("reap_state:w9:p95", json.dumps({"attempts": 2, "next_retry_at": 9999999999.0, "error": "newer", "claim_holder": "", "claim_expires_at": 0.0}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": []}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        Conductor(st, HerdrClient(proj, runner=r95_runner), max_nudge_attempts=2)._reap_retired_worker_panes()
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = 'ses_r95'").fetchone()["pane_id"], "w9:p95")
+        self.assertIn("newer", st.get_meta("reap_state:w9:p95") or "")
+
+        # Non-vacuous R8-3 pre-send gate: bump attempt AFTER claim during post-launch probe #4 -> 0 prompts sent!
+        proj_g = self.root / "proj_r10_gate"
+        proj_g.mkdir()
+        st_g = DocketStore(proj_g)
+        st_g.init_db()
+        sb_g = CollabEngine(st_g).create_spawn_batch("planner", workers=[{"worker_name": "wgate", "harness": "codex", "brief": "Gate"}])
+        wg_id = sb_g["spawns"][0]["session_id"]
+        with st_g.read_tx() as conn:
+            ev_g = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? ORDER BY event_id DESC LIMIT 1", (sb_g["batch_id"],)).fetchone()["event_id"]
+        sha_g = st_g.put_blob("Gate brief")
+        with st_g.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES ('dlv_gate', ?, ?, 1, ?, 'launch_pending', 'pending', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (ev_g, wg_id, sha_g),
+            )
+        get_count = 0
+        started_g = {"ok": False}
+        prompts_g = 0
+
+        def post_claim_gate_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal get_count, prompts_g
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:pG"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pG"}}}), "")
+            if args[:2] == ["agent", "start"]:
+                started_g["ok"] = True
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+            if args[:2] == ["agent", "get"]:
+                get_count += 1
+                if not started_g["ok"]:
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+                if get_count >= 4:
+                    with st_g.write_tx() as conn:
+                        conn.execute("UPDATE deliveries SET attempt = 99 WHERE delivery_id = 'dlv_gate'")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:pG"}}}), "")
+            if args[:2] == ["agent", "prompt"]:
+                prompts_g += 1
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        Conductor(st_g, HerdrClient(proj_g, runner=post_claim_gate_runner), state_dir=self.root / "st_g", nudge_backoff_s=0.0, max_nudge_attempts=4).step(after_event_id=ev_g, auto_launch=True)
+        self.assertEqual(prompts_g, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
