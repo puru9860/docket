@@ -16,7 +16,7 @@ from typing import Any
 
 from .catalog import detect_environment
 from .common import atomic_write_bytes, ensure_private_dir, new_id, utc_now
-from .errors import ConflictError, NotFoundError
+from .errors import AuthError, ConflictError, NotFoundError
 from .feedback import resolve_state_dir
 from .storage import DocketStore
 
@@ -290,7 +290,7 @@ def event_is_actionable(
             m = conn.execute(
                 """
                 SELECT status, baseline_tree, baseline_ref_json, depends_on_json,
-                       active_contract_id, current_round
+                       active_contract_id, current_round, revision
                 FROM milestones WHERE milestone_id = ?
                 """,
                 (ms_id,),
@@ -299,16 +299,34 @@ def event_is_actionable(
                 return False
             m_st = str(m["status"])
             if m_st == "approved":
-                return ev_type in {"round.approved", "question.answered"} and ses["role"] == "planner"
+                if ses["role"] != "planner":
+                    return False
+                if ev_type == "round.approved":
+                    return True
+                if ev_type == "question.answered":
+                    return payload_obj.get("milestone_status") == "approved"
+                return False
             if r["repo_root"]:
                 has_ready_baseline = m["baseline_tree"] is not None
             else:
                 has_ready_baseline = (m["baseline_ref_json"] is not None) or (
                     str(m["depends_on_json"] or "[]") == "[]"
                 )
+            if ev_type == "contract.drafted":
+                return m_st == "draft"
+            if ev_type == "milestone.escalated":
+                return m_st == "escalated"
+            if ev_type in {"round.holding_for_user", "round.blocked"}:
+                return m_st == "holding_for_user"
             if ev_type == "contract.frozen":
+                if payload_obj.get("contract_id") and m["active_contract_id"]:
+                    if str(payload_obj["contract_id"]) != str(m["active_contract_id"]):
+                        return False
                 return m_st in {"building", "changes_requested"} and has_ready_baseline
             if ev_type == "contract.amended":
+                if payload_obj.get("contract_id") and m["active_contract_id"]:
+                    if str(payload_obj["contract_id"]) != str(m["active_contract_id"]):
+                        return False
                 if ses["role"] == "builder":
                     return m_st in {"building", "changes_requested"} and has_ready_baseline
                 return m_st in {"building", "changes_requested"}
@@ -341,6 +359,15 @@ def event_is_actionable(
                 ev_cid = payload_obj.get("contract_id")
                 if ev_cid and ev_cid != m["active_contract_id"]:
                     return False
+                if payload_obj.get("revision") is not None and int(payload_obj["revision"]) != int(m["revision"]):
+                    return False
+        elif ev_type == "run.ready_to_finish":
+            open_ms = conn.execute(
+                "SELECT 1 FROM milestones WHERE run_id = ? AND status NOT IN ('approved', 'cancelled') LIMIT 1",
+                (wid,),
+            ).fetchone()
+            if open_ms is not None:
+                return False
         return True
     if kind == "discuss":
         c = conn.execute(
@@ -681,16 +708,24 @@ def watch_for_wake(
                             continue
                         dlv = conn.execute(
                             """
-                            SELECT delivery_id, status FROM deliveries
+                            SELECT delivery_id, status, method FROM deliveries
                             WHERE event_id = ? AND session_id = ? AND generation = ?
                             ORDER BY created_at DESC LIMIT 1
                             """,
                             (ev_id, session_id, ses_gen),
                         ).fetchone()
-                        consumed = {"sent", "started", "picked_up"} if skip_sent else {"started", "picked_up"}
-                        if dlv is not None and dlv["status"] in consumed:
-                            continue
                         if dlv is not None:
+                            d_st = str(dlv["status"])
+                            d_meth = str(dlv["method"] or "")
+                            if d_st in {"started", "picked_up"}:
+                                continue
+                            if d_st == "pending" and d_meth in {"herdr_prompt", "herdr_fallback"}:
+                                continue
+                            if d_st == "sent":
+                                if skip_sent or d_meth in {"stop_hook", "herdr_prompt+stop", "herdr_fallback+stop"}:
+                                    continue
+                                if d_meth not in {"herdr_prompt", "herdr_fallback"}:
+                                    continue
                             existing_dlv_id = str(dlv["delivery_id"])
                     else:
                         if not _workflow_is_active(conn, str(row["workflow_kind"]), str(row["workflow_id"])):
@@ -714,6 +749,7 @@ def watch_for_wake(
 
         if matched_ev is not None:
             dlv_id = existing_dlv_id
+            claimed_wake = session_id is None
             if session_id is not None:
                 now = utc_now()
                 if dlv_id is None:
@@ -724,7 +760,7 @@ def watch_for_wake(
                     sha = store.put_blob(banner_tmp)
                     new_dlv_id = new_id("dlv")
                     with store.write_tx() as conn:
-                        conn.execute(
+                        ins_cur = conn.execute(
                             """
                             INSERT OR IGNORE INTO deliveries (
                                 delivery_id, event_id, session_id, generation, payload_blob_sha256,
@@ -733,21 +769,53 @@ def watch_for_wake(
                             """,
                             (new_dlv_id, matched_ev["event_id"], session_id, ses_gen, sha, now, now),
                         )
-                        row_d = conn.execute(
-                            "SELECT delivery_id FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = ?",
-                            (matched_ev["event_id"], session_id, ses_gen),
-                        ).fetchone()
-                        dlv_id = str(row_d["delivery_id"]) if row_d is not None else new_dlv_id
+                        if ins_cur.rowcount > 0:
+                            dlv_id = new_dlv_id
+                            claimed_wake = True
+                        else:
+                            upd_lost = conn.execute(
+                                """
+                                UPDATE deliveries
+                                SET status = 'sent', method = 'stop_hook', updated_at = ?
+                                WHERE event_id = ? AND session_id = ? AND generation = ?
+                                  AND (status = 'failed' OR (status = 'pending' AND method = 'launch_pending'))
+                                """,
+                                (now, matched_ev["event_id"], session_id, ses_gen),
+                            )
+                            if upd_lost.rowcount > 0:
+                                row_d = conn.execute(
+                                    "SELECT delivery_id FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = ?",
+                                    (matched_ev["event_id"], session_id, ses_gen),
+                                ).fetchone()
+                                dlv_id = str(row_d["delivery_id"]) if row_d is not None else None
+                                claimed_wake = dlv_id is not None
                 else:
                     with store.write_tx() as conn:
-                        conn.execute(
+                        upd_cur = conn.execute(
                             """
                             UPDATE deliveries
-                            SET status = 'sent', method = 'stop_hook', updated_at = ?
-                            WHERE delivery_id = ? AND status IN ('pending', 'failed')
+                            SET status = 'sent',
+                                method = CASE
+                                    WHEN status = 'sent' AND method = 'herdr_prompt' THEN 'herdr_prompt+stop'
+                                    WHEN status = 'sent' AND method = 'herdr_fallback' THEN 'herdr_fallback+stop'
+                                    ELSE 'stop_hook'
+                                END,
+                                updated_at = ?
+                            WHERE delivery_id = ?
+                              AND (
+                                  status = 'failed'
+                                  OR (status = 'pending' AND method = 'launch_pending')
+                                  OR (status = 'sent' AND method IN ('herdr_prompt', 'herdr_fallback'))
+                              )
                             """,
                             (now, dlv_id),
                         )
+                        claimed_wake = upd_cur.rowcount > 0
+            if not claimed_wake:
+                if time.monotonic() >= deadline:
+                    return 0, {"wake": False, "exit_code": 0, "cursor": cursor}
+                time.sleep(max(0.01, float(poll_interval)))
+                continue
             ack_hint = (
                 f" | ack: python3 {shlex.quote(str(_DOCKET_BIN))} ack-pickup --delivery {dlv_id} --session {session_id} --generation {ses_gen}"
                 if (session_id and dlv_id)
@@ -805,6 +873,31 @@ def ack_pickup(
                 "SESSION_INACTIVE",
                 f"Session {session_id!r} is {ses['status']!r} and cannot acknowledge deliveries.",
             )
+        if store.bound_session is not None and str(store.bound_session["session_id"]) != session_id:
+            bs_id = str(store.bound_session["session_id"])
+            bs_row = conn.execute(
+                "SELECT role, workflow_kind, workflow_id, status FROM sessions WHERE session_id = ?",
+                (bs_id,),
+            ).fetchone()
+            allow_alias = False
+            if (
+                bs_row is not None
+                and bs_row["role"] == "planner"
+                and bs_row["workflow_kind"] == "run"
+                and bs_row["status"] not in {"retired", "closed"}
+                and ses["workflow_kind"] == "run"
+                and ses["workflow_id"] == bs_row["workflow_id"]
+                and ses["role"] == "builder"
+            ):
+                r_row = conn.execute(
+                    "SELECT role_mode FROM runs WHERE run_id = ?", (bs_row["workflow_id"],)
+                ).fetchone()
+                allow_alias = r_row is not None and r_row["role_mode"] == "2-role"
+            if not allow_alias:
+                raise AuthError(
+                    "SCOPE_MISMATCH",
+                    f"Bound session {bs_id!r} cannot acknowledge delivery for session {session_id!r}.",
+                )
         if dlv["session_id"] != session_id:
             raise ConflictError(
                 "SESSION_MISMATCH",
@@ -899,6 +992,8 @@ def _run_hook_wrapper_test(temp_root: Path, wake_sh: Path, agy_sh: Path) -> dict
         text=True,
         check=False,
     )
+    with tstore.write_tx() as conn:
+        tstore.emit_event(conn, "run", run_id, "contract.amended", target_role="builder")
     p_agy = subprocess.run(
         ["bash", str(agy_sh)],
         cwd=str(outside),

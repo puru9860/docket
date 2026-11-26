@@ -277,6 +277,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     status TEXT NOT NULL CHECK (status IN ('open', 'concluded', 'cancelled')),
     conclusion_summary TEXT,
     dissent_json TEXT NOT NULL DEFAULT '[]',
+    creator_session_id TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -493,6 +494,7 @@ class DocketStore:
         self._ensure_column(conn, "sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(conn, "spawns", "seq", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(conn, "deliveries", "last_nudge_at", "TEXT")
+        self._ensure_column(conn, "conversations", "creator_session_id", "TEXT")
 
         conn.execute(
             """
@@ -519,6 +521,33 @@ class DocketStore:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_unique_esg ON deliveries(event_id, session_id, generation)"
         )
+        prov_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'question_round_provenance_v1'"
+        ).fetchone()
+        if prov_row is None or prov_row["value"] != "1":
+            conn.execute(
+                """
+                UPDATE questions
+                SET round_id = (
+                    SELECT f.round_id
+                    FROM findings f
+                    WHERE f.finding_id = questions.finding_id
+                )
+                WHERE finding_id IS NOT NULL
+                  AND (
+                      round_id IS NULL
+                      OR round_id != (
+                          SELECT f.round_id FROM findings f WHERE f.finding_id = questions.finding_id
+                      )
+                  )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO schema_meta (key, value) VALUES ('question_round_provenance_v1', '1')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """
+            )
         conn.execute(
             """
             UPDATE questions
@@ -610,8 +639,19 @@ class DocketStore:
                 f_tbl_row = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
                 ).fetchone()
+                prov_row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'question_round_provenance_v1'"
+                ).fetchone()
+                conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
                 needs_findings_rebuild = f_tbl_row is not None and "'waived'" not in str(f_tbl_row["sql"] or "")
-                needs_migrate = found_ver < SCHEMA_VERSION or idx_row is None or needs_findings_rebuild
+                needs_migrate = (
+                    found_ver < SCHEMA_VERSION
+                    or idx_row is None
+                    or needs_findings_rebuild
+                    or prov_row is None
+                    or prov_row["value"] != "1"
+                    or "creator_session_id" not in conv_cols
+                )
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -1104,3 +1144,57 @@ class DocketStore:
             "counts": counts,
             "cursor": cursor,
         }
+
+    def register_managed_checkout(
+        self, run_id: str, name: str, dev: int, ino: int, tree_sha: str
+    ) -> None:
+        """Record inode identity of a Docket-created managed checkout directory."""
+        key = f"managed_checkout:{run_id}:{name}"
+        val = canonical_json({"dev": int(dev), "ino": int(ino), "tree_sha": tree_sha})
+        self.set_meta(key, val)
+
+    def get_managed_checkout(self, run_id: str, name: str) -> dict[str, Any] | None:
+        """Return stored inode metadata for a managed checkout directory, if any."""
+        raw = self.get_meta(f"managed_checkout:{run_id}:{name}")
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def get_managed_checkouts(self, run_id: str) -> dict[str, dict[str, Any]]:
+        """Return all managed checkout records keyed by child directory name for run_id."""
+        prefix = f"managed_checkout:{run_id}:"
+        with self.read_tx() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key LIKE ?",
+                (f"{prefix}%",),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            k = str(row["key"])
+            name = k[len(prefix) :]
+            try:
+                val = json.loads(str(row["value"]))
+            except ValueError:
+                continue
+            if isinstance(val, dict):
+                out[name] = val
+        return out
+
+    def clear_managed_checkouts(self, run_id: str, names: list[str] | None = None) -> None:
+        """Delete managed checkout inode records for run_id (all or selected names)."""
+        with self.write_tx() as conn:
+            if names is None:
+                conn.execute(
+                    "DELETE FROM schema_meta WHERE key LIKE ?",
+                    (f"managed_checkout:{run_id}:%",),
+                )
+            else:
+                for name in names:
+                    conn.execute(
+                        "DELETE FROM schema_meta WHERE key = ?",
+                        (f"managed_checkout:{run_id}:{name}",),
+                    )

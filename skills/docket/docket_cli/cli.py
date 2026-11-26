@@ -10,6 +10,8 @@ import sqlite3
 import sys
 from typing import Any, Sequence
 
+from .auth import resolve_and_authorize_bound_session
+
 from .catalog import (
     detect_environment,
     load_catalog,
@@ -308,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--findings-json")
     p_dec.add_argument("--evidence-sha256")
     p_dec.add_argument("--expected-revision", type=int)
+    p_dec.add_argument("--round", type=int)
 
     p_disp = sub.add_parser("dispute", parents=[common], help="Dispute a finding via limitation")
     p_disp.add_argument("--run-id", required=True)
@@ -536,171 +539,30 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
     env_role = os.environ.get("DOCKET_ROLE", "").strip()
     env_session_id = os.environ.get("DOCKET_SESSION_ID", "").strip()
 
-    if env_session_id and store.db_path.is_file() and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch"}:
-        from .errors import AuthError
-
-        with store.read_tx() as conn:
-            ses = conn.execute(
-                """
-                SELECT role, status, workflow_kind, workflow_id, milestone_id, agent_name, generation
-                FROM sessions WHERE session_id = ?
-                """,
-                (env_session_id,),
-            ).fetchone()
-            if ses is None:
-                raise AuthError(
-                    "SESSION_NOT_FOUND",
-                    f"Bound DOCKET_SESSION_ID {env_session_id!r} was not found in store {store.project_root}.",
-                )
-            if ses["status"] in {"retired", "closed"}:
-                raise AuthError(
-                    "SESSION_RETIRED",
-                    f"Bound session {env_session_id!r} is {ses['status']!r} and can no longer execute commands.",
-                )
-            bound_role = str(ses["role"])
-            requested = (explicit or env_caller or env_role or bound_role).strip()
-            target_run_id = getattr(args, "run_id", None)
-            if requested != bound_role:
-                allow_2role_builder = False
-                if bound_role == "planner" and requested == "builder" and ses["workflow_kind"] == "run":
-                    if target_run_id is None or target_run_id == ses["workflow_id"]:
-                        r_row = conn.execute(
-                            "SELECT role_mode FROM runs WHERE run_id = ?",
-                            (ses["workflow_id"],),
-                        ).fetchone()
-                        allow_2role_builder = r_row is not None and r_row["role_mode"] == "2-role"
-                if not allow_2role_builder:
-                    raise AuthError(
-                        "CALLER_MISMATCH",
-                        f"Bound session {env_session_id!r} has role {bound_role!r}, cannot act as {requested!r}.",
-                    )
-
-            wf_kind = str(ses["workflow_kind"])
-            wf_id = str(ses["workflow_id"])
-            if args.cmd == "ack-pickup" and getattr(args, "session", None) != env_session_id:
-                raise AuthError(
-                    "SCOPE_MISMATCH",
-                    f"Bound session {env_session_id!r} cannot acknowledge delivery for session {getattr(args, 'session', None)!r}.",
-                )
-            if args.cmd == "session" and getattr(args, "subcmd", None) == "register":
-                req_sid = getattr(args, "session_id", None)
-                req_role = getattr(args, "role", None)
-                req_rid = getattr(args, "run_id", None)
-                if req_sid is not None and req_sid != env_session_id:
-                    raise AuthError(
-                        "SCOPE_MISMATCH",
-                        f"Bound session {env_session_id!r} cannot register session {req_sid!r}.",
-                    )
-                if req_role is not None and req_role != bound_role:
-                    raise AuthError(
-                        "CALLER_MISMATCH",
-                        f"Bound session {env_session_id!r} has role {bound_role!r}, cannot register role {req_role!r}.",
-                    )
-                if req_rid is not None and (wf_kind != "run" or req_rid != wf_id):
-                    raise AuthError(
-                        "SCOPE_MISMATCH",
-                        f"Bound session {env_session_id!r} cannot register against run {req_rid!r}.",
-                    )
-
-            if wf_kind == "run":
-                if args.cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer"}:
-                    if args.cmd == "run" and getattr(args, "subcmd", None) == "create":
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Run-bound session {env_session_id!r} cannot create a separate run.",
-                        )
-                    if target_run_id is not None and target_run_id != wf_id:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
-                        )
-                    if bound_role != "planner" and ses["milestone_id"] is not None:
-                        target_ms = getattr(args, "milestone", None)
-                        if target_ms is not None:
-                            ms_row = conn.execute(
-                                "SELECT milestone_id FROM milestones WHERE run_id = ? AND (milestone_id = ? OR code = ?)",
-                                (wf_id, target_ms, target_ms),
-                            ).fetchone()
-                            if ms_row is None or str(ms_row["milestone_id"]) != str(ses["milestone_id"]):
-                                raise AuthError(
-                                    "SCOPE_MISMATCH",
-                                    f"Bound session {env_session_id!r} is scoped to milestone {ses['milestone_id']!r}, not {target_ms!r}.",
-                                )
-                        elif args.cmd == "answer":
-                            q_row = conn.execute(
-                                "SELECT milestone_id FROM questions WHERE run_id = ? AND code = ?",
-                                (target_run_id or wf_id, getattr(args, "question", None)),
-                            ).fetchone()
-                            if q_row is None or str(q_row["milestone_id"]) != str(ses["milestone_id"]):
-                                raise AuthError(
-                                    "SCOPE_MISMATCH",
-                                    f"Bound session {env_session_id!r} cannot answer question {getattr(args, 'question', None)!r} outside milestone {ses['milestone_id']!r}.",
-                                )
-                elif args.cmd == "discuss":
-                    subc = getattr(args, "subcmd", None)
-                    if subc == "create" and target_run_id is not None and target_run_id != wf_id:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
-                        )
-                    if subc in {"post", "conclude"}:
-                        if bound_role != "planner":
-                            raise AuthError(
-                                "SCOPE_MISMATCH",
-                                f"Milestone-scoped session {env_session_id!r} ({bound_role!r}) cannot mutate discussions.",
-                            )
-                        c_row = conn.execute(
-                            "SELECT run_id FROM conversations WHERE conversation_id = ?",
-                            (getattr(args, "conversation", None),),
-                        ).fetchone()
-                        if c_row is None or str(c_row["run_id"] or "") != wf_id:
-                            raise AuthError(
-                                "SCOPE_MISMATCH",
-                                f"Bound run session {env_session_id!r} cannot mutate unrelated discussion {getattr(args, 'conversation', None)!r}.",
-                            )
-                elif args.cmd == "spawn":
-                    subc = getattr(args, "subcmd", None)
-                    if subc == "create" and target_run_id is not None and target_run_id != wf_id:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Bound session {env_session_id!r} owns run {wf_id!r}, not {target_run_id!r}.",
-                        )
-                    if subc in {"complete", "fail"}:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Run-bound session {env_session_id!r} cannot complete or fail spawn tasks.",
-                        )
-            elif wf_kind == "discuss":
-                if args.cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer", "limitation", "spawn"}:
-                    raise AuthError(
-                        "SCOPE_MISMATCH",
-                        f"Discussion-bound session {env_session_id!r} cannot run {args.cmd!r}.",
-                    )
-                if args.cmd == "discuss" and getattr(args, "subcmd", None) in {"create", "post", "conclude"}:
-                    if args.subcmd == "create" or getattr(args, "conversation", None) != wf_id:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Bound session {env_session_id!r} owns discussion {wf_id!r}.",
-                        )
-                    if args.subcmd == "post" and getattr(args, "sender", None) != ses["agent_name"]:
-                        raise AuthError(
-                            "CALLER_MISMATCH",
-                            f"Bound session {env_session_id!r} is participant {ses['agent_name']!r}, cannot post as {args.sender!r}.",
-                        )
-            elif wf_kind == "spawn":
-                if args.cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer", "limitation", "discuss"}:
-                    raise AuthError(
-                        "SCOPE_MISMATCH",
-                        f"Spawn-bound session {env_session_id!r} cannot run {args.cmd!r}.",
-                    )
-                if args.cmd == "spawn" and getattr(args, "subcmd", None) in {"create", "complete", "fail"}:
-                    if args.subcmd == "create" or getattr(args, "spawn", None) != wf_id:
-                        raise AuthError(
-                            "SCOPE_MISMATCH",
-                            f"Bound session {env_session_id!r} owns spawn {wf_id!r}.",
-                        )
-
-        store.bound_session = {"session_id": env_session_id, "generation": int(ses["generation"])}
+    if (
+        env_session_id
+        and store.db_path.is_file()
+        and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch"}
+    ):
+        requested, bound_meta = resolve_and_authorize_bound_session(
+            store,
+            env_session_id,
+            cmd=args.cmd,
+            subcmd=getattr(args, "subcmd", None),
+            explicit_caller=explicit,
+            env_caller=env_caller,
+            env_role=env_role,
+            target_run_id=getattr(args, "run_id", None),
+            target_milestone=getattr(args, "milestone", None),
+            target_question=getattr(args, "question", None),
+            target_conversation=getattr(args, "conversation", None),
+            target_spawn=getattr(args, "spawn", None),
+            target_sender=getattr(args, "sender", None),
+            target_ack_session=getattr(args, "session", None),
+            register_session_id=getattr(args, "session_id", None),
+            register_role=getattr(args, "role", None),
+        )
+        store.bound_session = bound_meta
         return requested
 
     if explicit:
@@ -934,6 +796,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             findings=_load_json_input(args.findings_json, default=[]),
             evidence_sha256=args.evidence_sha256,
             expected_revision=args.expected_revision,
+            expected_round=args.round,
             request_id=request_id,
         )
 

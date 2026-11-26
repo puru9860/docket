@@ -656,14 +656,12 @@ class DocketEngine:
         *,
         count_round: bool = True,
     ) -> tuple[str, str | None, int]:
-        if rnd is not None:
-            conn.execute(
-                "UPDATE rounds SET status = 'changes_requested', verdict = 'changes_requested' WHERE round_id = ?",
-                (rnd["round_id"],),
-            )
-        if not count_round:
-            return "changes_requested", None, corr_rounds
-        if corr_rounds >= max_corr:
+        if count_round and corr_rounds >= max_corr:
+            if rnd is not None:
+                conn.execute(
+                    "UPDATE rounds SET status = 'escalated', verdict = 'escalated' WHERE round_id = ?",
+                    (rnd["round_id"],),
+                )
             esc_code = self._next_question_code(conn, run_id)
             esc_id = new_id("qst")
             conn.execute(
@@ -687,6 +685,13 @@ class DocketEngine:
                 ),
             )
             return "escalated", "correction_round_cap", corr_rounds
+        if rnd is not None:
+            conn.execute(
+                "UPDATE rounds SET status = 'changes_requested', verdict = 'changes_requested' WHERE round_id = ?",
+                (rnd["round_id"],),
+            )
+        if not count_round:
+            return "changes_requested", None, corr_rounds
         return "changes_requested", None, corr_rounds + 1
 
     def refresh_ready_dependent_baselines_for_active_runs(
@@ -713,21 +718,24 @@ class DocketEngine:
             try:
                 self._refresh_ready_dependent_baselines(rid)
                 healed_runs.append(rid)
-            except DocketError as exc:
-                errors.append({"run_id": rid, "code": exc.code, "error": exc.message})
+            except Exception as exc:
+                code = exc.code if isinstance(exc, DocketError) else type(exc).__name__
+                msg = exc.message if isinstance(exc, DocketError) else str(exc)
+                errors.append({"run_id": rid, "code": code, "error": msg})
         return {"healed_runs": healed_runs, "errors": errors}
 
     def _heal_deferred_freeze_result(self, run_id: str, res: dict[str, Any]) -> dict[str, Any]:
-        """Refresh a deferred freeze response if its milestone dependencies are now approved."""
+        """Refresh a deferred freeze response if its exact contract revision is still active and unblocked."""
         if not res.get("ready_to_build"):
             self._refresh_ready_dependent_baselines(run_id, only_milestone_id=res["milestone_id"])
             with self.store.read_tx() as conn:
                 ms_chk = conn.execute(
-                    "SELECT status, baseline_tree, baseline_ref_json, revision FROM milestones WHERE milestone_id = ?",
+                    "SELECT status, baseline_tree, baseline_ref_json, revision, active_contract_id FROM milestones WHERE milestone_id = ?",
                     (res["milestone_id"],),
                 ).fetchone()
             if (
                 ms_chk is not None
+                and ms_chk["active_contract_id"] == res.get("contract_id")
                 and ms_chk["status"] == "building"
                 and (ms_chk["baseline_tree"] or ms_chk["baseline_ref_json"])
             ):
@@ -1063,7 +1071,11 @@ class DocketEngine:
                 crit_sid = self._ensure_role_session(conn, run_row, ms_row, "reviewer")
             event_type = "contract.critique_required" if critique_required else "contract.drafted"
             target_role = "reviewer" if critique_required else "human"
-            ev_payload: dict[str, Any] = {"contract_id": contract_id, "critique_triggers": critique_triggers}
+            ev_payload: dict[str, Any] = {
+                "contract_id": contract_id,
+                "revision": new_rev,
+                "critique_triggers": critique_triggers,
+            }
             if critique_required and crit_sid:
                 ev_payload["session_id"] = crit_sid
             event_id = self.store.emit_event(
@@ -1234,7 +1246,7 @@ class DocketEngine:
             crit_sid: str | None = None
             if mode == "force":
                 crit_sid = self._ensure_role_session(conn, run_row, ms_row, "reviewer")
-            ov_payload: dict[str, Any] = {"mode": mode}
+            ov_payload: dict[str, Any] = {"mode": mode, "contract_id": ctr_id, "revision": new_rev}
             if mode == "force" and crit_sid:
                 ov_payload["session_id"] = crit_sid
             event_id = self.store.emit_event(
@@ -1843,6 +1855,7 @@ class DocketEngine:
                             candidate_tree,
                             work_dir,
                             symlink_deps=True,
+                            allow_work_dir=True,
                             scope=run_id,
                         )
                         v_res = run_verify_commands(v_cmds_r, work_dir)
@@ -2223,6 +2236,13 @@ class DocketEngine:
                         (cap_json, now, ms["milestone_id"]),
                     )
                 if cur.rowcount:
+                    live_ms = conn.execute(
+                        "SELECT active_contract_id FROM milestones WHERE milestone_id = ?",
+                        (ms["milestone_id"],),
+                    ).fetchone()
+                    live_cid = (
+                        live_ms["active_contract_id"] if live_ms is not None else ms["active_contract_id"]
+                    )
                     self.store.emit_event(
                         conn,
                         "run",
@@ -2231,7 +2251,7 @@ class DocketEngine:
                         milestone_id=str(ms["milestone_id"]),
                         target_role="builder",
                         payload={
-                            "contract_id": ms["active_contract_id"],
+                            "contract_id": live_cid,
                             "baseline_tree": cap["tree_sha"] if cap is not None else None,
                         },
                     )
@@ -2248,6 +2268,7 @@ class DocketEngine:
         findings: list[dict[str, Any]] | None = None,
         evidence_sha256: str | None = None,
         expected_revision: int | None = None,
+        expected_round: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         if verdict not in {"approve", "changes_requested", "holding_for_user"}:
@@ -2283,6 +2304,8 @@ class DocketEngine:
             "evidence_sha256": evidence_sha256,
             "expected_revision": expected_revision,
         }
+        if expected_round is not None:
+            payload["expected_round"] = int(expected_round)
         cached = self.store.lookup_operation(request_id, "round.decide", caller, payload)
         if cached is not None:
             if cached.get("milestone_status") == "approved":
@@ -2320,6 +2343,16 @@ class DocketEngine:
                 authority_mode=run_row["authority_mode"],
                 role_mode=run_row["role_mode"],
             )
+            if (
+                self.store.bound_session is not None
+                and evidence_sha256 is None
+                and expected_revision is None
+                and expected_round is None
+            ):
+                raise ValidationError(
+                    "DECIDE_PIN_REQUIRED",
+                    "Bound session verdicts must specify --evidence-sha256, --expected-revision, or --round.",
+                )
             self._check_revision(ms_row, expected_revision, "Milestone")
             if ms_row["status"] != "submitted":
                 raise ConflictError(
@@ -2333,6 +2366,11 @@ class DocketEngine:
             ).fetchone()
             if rnd is None or rnd["status"] != "submitted":
                 raise ConflictError("ROUND_NOT_SUBMITTED", "Latest round is not in 'submitted' state.")
+            if expected_round is not None and int(rnd["round_number"]) != int(expected_round):
+                raise ConflictError(
+                    "ROUND_MISMATCH",
+                    f"Expected round {int(expected_round)}, but latest submitted round is {int(rnd['round_number'])}.",
+                )
             if evidence_sha256 is not None and evidence_sha256 != rnd["evidence_sha256"]:
                 raise ConflictError(
                     "EVIDENCE_MISMATCH",
@@ -2626,6 +2664,7 @@ class DocketEngine:
                 target_role=target_role,
                 payload={
                     "round_id": round_id,
+                    "round_number": int(rnd["round_number"]),
                     "verdict": final_verdict,
                     "correction_rounds": correction_rounds,
                     "question_codes": holding_questions + ([escalation_q] if escalation_q else []),
@@ -2985,7 +3024,7 @@ class DocketEngine:
                                 corr_rounds,
                                 max_corr,
                                 now,
-                                count_round=(rnd is None or rnd["verdict"] != "changes_requested"),
+                                count_round=(rnd is None or rnd["verdict"] not in {"changes_requested", "escalated"}),
                             )
                     elif clean_choice in {"not_covered", "retire_limitation"}:
                         if clean_choice == "retire_limitation" and q_row["limitation_id"]:
@@ -3015,7 +3054,7 @@ class DocketEngine:
                                 corr_rounds,
                                 max_corr,
                                 now,
-                                count_round=(rnd is None or rnd["verdict"] != "changes_requested"),
+                                count_round=(rnd is None or rnd["verdict"] not in {"changes_requested", "escalated"}),
                             )
 
                 elif q_kind == "holding_question":
@@ -3112,7 +3151,7 @@ class DocketEngine:
                         hold_reason = None
                         if rnd is not None:
                             conn.execute(
-                                "UPDATE rounds SET status = 'changes_requested' WHERE round_id = ?",
+                                "UPDATE rounds SET status = 'changes_requested', verdict = 'changes_requested' WHERE round_id = ?",
                                 (rnd["round_id"],),
                             )
                     elif clean_choice == "accept_as_is":
@@ -3800,8 +3839,17 @@ class DocketEngine:
             }
 
         res, replayed = self.store.run_idempotent_ex(request_id, "run.finish", caller, payload, op)
-        if not replayed or "cleanup" not in res:
-            res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
+        prev_c = res.get("cleanup") if isinstance(res.get("cleanup"), dict) else None
+        if not replayed or prev_c is None or bool(prev_c.get("errors")):
+            managed_records = self.store.get_managed_checkouts(run_id)
+            c_res = cleanup_run_workdirs(self.store.data_root, run_id, managed_records=managed_records)
+            removed_names = list(c_res.pop("removed_managed_names", []))
+            if removed_names:
+                self.store.clear_managed_checkouts(run_id, removed_names)
+            if prev_c is not None:
+                c_res["removed_checkout"] = bool(prev_c.get("removed_checkout") or c_res["removed_checkout"])
+                c_res["removed_work"] = bool(prev_c.get("removed_work") or c_res["removed_work"])
+            res["cleanup"] = c_res
             self.store.update_operation_result(res["request_id"], "run.finish", res)
         return res
 
@@ -3903,8 +3951,17 @@ class DocketEngine:
             }
 
         res, replayed = self.store.run_idempotent_ex(request_id, "run.cancel", caller, payload, op)
-        if not replayed or "cleanup" not in res:
-            res["cleanup"] = cleanup_run_workdirs(self.store.data_root, run_id)
+        prev_c = res.get("cleanup") if isinstance(res.get("cleanup"), dict) else None
+        if not replayed or prev_c is None or bool(prev_c.get("errors")):
+            managed_records = self.store.get_managed_checkouts(run_id)
+            c_res = cleanup_run_workdirs(self.store.data_root, run_id, managed_records=managed_records)
+            removed_names = list(c_res.pop("removed_managed_names", []))
+            if removed_names:
+                self.store.clear_managed_checkouts(run_id, removed_names)
+            if prev_c is not None:
+                c_res["removed_checkout"] = bool(prev_c.get("removed_checkout") or c_res["removed_checkout"])
+                c_res["removed_work"] = bool(prev_c.get("removed_work") or c_res["removed_work"])
+            res["cleanup"] = c_res
             self.store.update_operation_result(res["request_id"], "run.cancel", res)
         return res
 

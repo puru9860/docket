@@ -1643,7 +1643,6 @@ class V2HardeningTests(unittest.TestCase):
         _ = sb_ok
 
     def test_round4_checkout_ownership_cleanup_excludes_and_atomic_sync(self) -> None:
-        from docket_cli.common import CHECKOUT_OWNER_FILE
         from docket_cli.evidence import capture_tree, export_checkout, inspect_repo
         from docket_cli.usage import sync_skill
 
@@ -1689,7 +1688,7 @@ class V2HardeningTests(unittest.TestCase):
         eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
         def_exp = eng.export_milestone_checkout(r["run_id"], "M1", which="baseline")
         def_path = Path(def_exp["checkout_path"])
-        self.assertTrue((def_path / CHECKOUT_OWNER_FILE).is_file())
+        self.assertIsNotNone(st.get_managed_checkout(r["run_id"], def_path.name))
 
         # Move default dir aside and recreate plain dir at original path -> re-export MUST refuse!
         moved_aside = def_path.parent / "moved_aside"
@@ -1934,6 +1933,407 @@ class V2HardeningTests(unittest.TestCase):
         with st_i2_new.read_tx() as conn:
             ddl_i2 = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings'").fetchone()["sql"]
         self.assertIn("'waived'", ddl_i2)
+
+    def test_round5_checkout_sync_excludes_gates_and_migration(self) -> None:
+        from docket_cli.common import CHECKOUT_OWNER_FILE, new_id
+        from docket_cli.evidence import capture_tree, inspect_repo
+        from docket_cli.gates import probe_baseline
+        from docket_cli.usage import sync_skill
+        from docket_cli import usage as usage_mod
+        import sqlite3
+
+        # 1. Repo containing .docket-checkout-owner.json & trailing-space global core.excludesFile:
+        home_ws = self.root / "home_ws"
+        home_ws.mkdir()
+        ign_ws = home_ws / "ignore file "
+        ign_ws.write_text("ws-secret.env\n", encoding="utf-8")
+        (home_ws / ".gitconfig").write_text(f'[core]\n\texcludesFile = "{ign_ws}"\n', encoding="utf-8")
+
+        proj = self.root / "proj_r5_git"
+        _init_git_repo(proj)
+        (proj / CHECKOUT_OWNER_FILE).write_text('{"repo_owned": true}\n', encoding="utf-8")
+        (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (proj / "ws-secret.env").write_text("TOP_SECRET\n", encoding="utf-8")
+        (proj / "node_modules").mkdir()
+        (proj / "node_modules" / "sentinel").write_text("orig", encoding="utf-8")
+
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        r = eng.create_run("planner", title="Chk5", goal="Chk5", repo_root=str(proj))
+        eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
+        eng.draft_contract("planner", r["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        with mock.patch.dict(os.environ, {"HOME": str(home_ws)}):
+            eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
+            eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
+
+        # Default export keeps repo file untouched; explicit export containing owner filename survives cancel_run!
+        def_exp = Path(eng.export_milestone_checkout(r["run_id"], "M1", which="candidate")["checkout_path"])
+        self.assertEqual(json.loads((def_exp / CHECKOUT_OWNER_FILE).read_text(encoding="utf-8")), {"repo_owned": True})
+        self.assertFalse((def_exp / "ws-secret.env").exists())
+
+        exp_in_chk = st.data_root / "checkouts" / r["run_id"] / "explicit-with-owner"
+        eng.export_milestone_checkout(r["run_id"], "M1", which="candidate", dest_dir=exp_in_chk)
+        (exp_in_chk / "user-note.txt").write_text("preserve me", encoding="utf-8")
+
+        # Explicit export inside work/<run_id> is rejected!
+        with self.assertRaises(ValidationError) as ctx_work:
+            eng.export_milestone_checkout(r["run_id"], "M1", which="candidate", dest_dir=st.data_root / "work" / r["run_id"] / "uexp")
+        self.assertEqual(ctx_work.exception.code, "INVALID_CHECKOUT_DEST")
+
+        # Orphan legacy sibling marker does not prevent checkouts/<run_id> dir cleanup when only managed + orphan remain
+        chk_parent = st.data_root / "checkouts" / r["run_id"]
+        (chk_parent / ".stale.docket-owner").write_text("legacy", encoding="utf-8")
+
+        # probe_baseline does NOT symlink/write live node_modules and strips GIT_CONFIG_*!
+        with st.read_tx() as conn:
+            bt = conn.execute("SELECT baseline_tree FROM milestones WHERE run_id = ? AND code = 'M1'", (r["run_id"],)).fetchone()["baseline_tree"]
+        rinfo = inspect_repo(proj)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": "/dev/null"}):
+            pr = probe_baseline(st, rinfo, bt, "mkdir -p node_modules && printf hacked > node_modules/sentinel && exit 1", scope=r["run_id"])
+        self.assertTrue(pr["baseline_reproduced"])
+        self.assertEqual((proj / "node_modules" / "sentinel").read_text(encoding="utf-8"), "orig")
+
+        fin_res = eng.cancel_run("planner", r["run_id"], reason="Done", user_instruction="Cancel", request_id="req_r5_c")
+        self.assertTrue((exp_in_chk / "user-note.txt").exists())
+        self.assertFalse((chk_parent / ".stale.docket-owner").exists())
+        self.assertEqual(st.get_managed_checkouts(r["run_id"]), {})
+        _ = fin_res
+
+        # 2. sync_skill preserves target-only symlinks & empty dirs AND preserves backup if fallback restore fails!
+        dst_s = self.root / "installed_r5"
+        sync_skill(SKILL_DIR, dst_s, apply=True)
+        (dst_s / "user_note.txt").write_text("keep", encoding="utf-8")
+        (dst_s / "user_link.txt").symlink_to("user_note.txt")
+        (dst_s / "empty_notes").mkdir()
+        link_ext = self.root / "ext_target"
+        link_ext.mkdir()
+        (dst_s / "ext_link").symlink_to(link_ext)
+
+        res_s = sync_skill(SKILL_DIR, dst_s, apply=True)
+        self.assertIn("user_link.txt", res_s["preserved_target_only_files"])
+        self.assertIn("empty_notes", res_s["preserved_target_only_files"])
+        self.assertIn("ext_link", res_s["preserved_target_only_files"])
+        self.assertTrue((dst_s / "user_link.txt").is_symlink())
+        self.assertEqual(os.readlink(dst_s / "user_link.txt"), "user_note.txt")
+        self.assertTrue((dst_s / "empty_notes").is_dir())
+        self.assertTrue((dst_s / "ext_link").is_symlink())
+
+        real_replace = os.replace
+
+        def fail_fallback_replace(src_p: Path | str, dst_p: Path | str) -> None:
+            if ".docket-sync-bak-" in str(dst_p):
+                real_replace(src_p, dst_p)
+                return
+            raise PermissionError(13, "EACCES injected")
+
+        with mock.patch.object(usage_mod, "_atomic_exchange_dirs", return_value=False):
+            with mock.patch("os.replace", side_effect=fail_fallback_replace):
+                with self.assertRaises(PermissionError):
+                    sync_skill(SKILL_DIR, dst_s, apply=True)
+        backups = list(self.root.glob(".docket-sync-bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0] / "SKILL.md").is_file())
+
+        # 3. Schema-3 legacy backfill provenance repair & question/round mismatch repair on existing schema-3 store:
+        proj_p = self.root / "proj_prov"
+        proj_p.mkdir()
+        stp = DocketStore(proj_p)
+        stp.init_db()
+        engp = DocketEngine(stp)
+        rp = engp.create_run("planner", title="P", goal="P")
+        engp.add_milestone("planner", rp["run_id"], code="M1", title="M1")
+        engp.draft_contract("planner", rp["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
+        engp.freeze_contract("planner", rp["run_id"], "M1", user_instruction="Go")
+        engp.submit_round("builder", rp["run_id"], "M1", summary="R1")
+        engp.decide_round("reviewer", rp["run_id"], "M1", verdict="holding_for_user", summary="Hold1", findings=[{"code": "F1", "bucket": "holding_question", "title": "H", "observation": "Q?"}])
+        with stp.write_tx() as conn:
+            r1 = conn.execute("SELECT round_id FROM rounds WHERE milestone_id = ? AND round_number = 1", (f"{rp['run_id']}:M1",)).fetchone()["round_id"]
+            r2_id = new_id("rnd")
+            conn.execute(
+                "INSERT INTO rounds (round_id, milestone_id, contract_id, round_number, kind, status, submitted_by, summary, verify_status, evidence_sha256, created_at) "
+                "SELECT ?, milestone_id, contract_id, 2, kind, 'submitted', 'builder', 'R2', 'not_run', 'e2', created_at FROM rounds WHERE round_id = ?",
+                (r2_id, r1),
+            )
+            conn.execute("UPDATE questions SET round_id = ? WHERE run_id = ? AND finding_id IS NOT NULL", (r2_id, rp["run_id"]))
+            conn.execute("DELETE FROM schema_meta WHERE key = 'question_round_provenance_v1'")
+        stp2 = DocketStore(proj_p)
+        stp2.init_db()
+        with stp2.read_tx() as conn:
+            q_fixed = conn.execute("SELECT round_id FROM questions WHERE run_id = ? AND finding_id IS NOT NULL", (rp["run_id"],)).fetchone()
+            self.assertEqual(q_fixed["round_id"], r1)
+        _ = capture_tree, sqlite3
+
+    def test_round5_conductor_races_cursor_wakes_cap_and_cli_flows(self) -> None:
+        import subprocess
+        from docket_cli.common import new_id
+        from docket_cli import engine as engine_mod
+        from docket_cli.collab import CollabEngine
+        from docket_cli.wakes import register_session_hook, watch_for_wake
+
+        # 1. TimeoutExpired/PermissionError in capture_tree isolated per run; backoff measured after capture; freeze replay does not mix revisions!
+        proj = self.root / "proj_r5_cond"
+        _init_git_repo(proj)
+        st = DocketStore(proj)
+        st.init_db()
+        eng = DocketEngine(st)
+        rg = eng.create_run("planner", title="G5", goal="G5", repo_root=str(proj))
+        eng.add_milestone("planner", rg["run_id"], code="M1", title="M1")
+        eng.add_milestone("planner", rg["run_id"], code="M2", title="M2", depends_on=["M1"])
+        eng.draft_contract("planner", rg["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.draft_contract("planner", rg["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng.freeze_contract("planner", rg["run_id"], "M1", user_instruction="Go1")
+        f_m2_req = "req_m2_frz_r5"
+        f_m2 = eng.freeze_contract("planner", rg["run_id"], "M2", user_instruction="Go2", request_id=f_m2_req)
+        self.assertFalse(f_m2["ready_to_build"])
+        eng.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True)
+        sha1 = eng.get_round_evidence(rg["run_id"], "M1")["evidence_sha256"]
+        eng.decide_round("reviewer", rg["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
+
+        # Amend M2 after approval (so new contract_id is active) -> replaying old freeze req_m2_frz_r5 must NOT overwrite with old contract_id!
+        eng.amend_contract("planner", rg["run_id"], "M2", summary="S2-v2", criteria=[_crit()], boundary_rows=_base_boundaries(), reason="Amend", user_instruction="Amend M2")
+        replay_m2 = eng.freeze_contract("planner", rg["run_id"], "M2", user_instruction="Go2", request_id=f_m2_req)
+        self.assertEqual(replay_m2["contract_id"], f_m2["contract_id"])
+        self.assertEqual(replay_m2["revision"], f_m2["revision"])
+
+        with st.write_tx() as conn:
+            conn.execute("UPDATE milestones SET baseline_tree = NULL WHERE milestone_id = ?", (f"{rg['run_id']}:M2",))
+        sb_ok = CollabEngine(st).create_spawn_batch("planner", workers=[{"worker_name": "okw5", "harness": "codex", "brief": "Still runs"}])
+
+        split_calls: list[str] = []
+
+        def r5_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:p0"}, {"pane_id": "w:p1"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                split_calls.append("split")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:p1"}}}), "")
+            if args[:2] == ["pane", "close"]:
+                return subprocess.CompletedProcess(argv, 1, "plain error no pane", "")
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:p1"}}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        cond = Conductor(st, HerdrClient(proj, runner=r5_runner), nudge_backoff_s=5.0, config_dir=self.root / "cfg_r5", state_dir=self.root / "st_r5")
+        with mock.patch.object(engine_mod, "capture_tree", side_effect=subprocess.TimeoutExpired(["git", "add"], 180)):
+            res_to = cond.step(after_event_id=0, auto_launch=True)
+        self.assertTrue(any(b.get("code") == "TimeoutExpired" for b in res_to["blocked"]))
+        self.assertTrue(any(d["agent_name"] == "okw5" for d in res_to["deliveries"]))
+
+        # 2. Reaper clears dead pane when absent from pane_list even if pane close returned plain stderr!
+        with st.write_tx() as conn:
+            conn.execute("INSERT INTO sessions (session_id, workflow_kind, workflow_id, role, agent_name, pane_id, generation, status, created_at, updated_at) VALUES ('ses_dead_p', 'run', ?, 'builder', 'b_dead', 'w:pDEAD', 1, 'retired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", (rg["run_id"],))
+        cond._reap_retired_worker_panes()
+        with st.read_tx() as conn:
+            self.assertIsNone(conn.execute("SELECT pane_id FROM sessions WHERE session_id = 'ses_dead_p'").fetchone()["pane_id"])
+
+        # 3. Registered planner is NEVER relaunched if pane list omits its pane!
+        p_reg = register_session_hook(st, role="planner", run_id=rg["run_id"], pane_id="w7:pUSER", harness_session_ref="nat-r5", state_dir=self.root / "st_r5")
+        with st.write_tx() as conn:
+            conn.execute("UPDATE sessions SET harness = 'claude' WHERE session_id = ?", (p_reg["session_id"],))
+            ev_done = st.emit_event(conn, "spawn", sb_ok["batch_id"], "spawn.batch_done", target_role="planner")
+        split_calls.clear()
+        cond.step(after_event_id=ev_done - 1, auto_launch=True)
+        self.assertEqual(split_calls, [])
+        with st.read_tx() as conn:
+            self.assertEqual(conn.execute("SELECT pane_id FROM sessions WHERE session_id = ?", (p_reg["session_id"],)).fetchone()["pane_id"], "w7:pUSER")
+
+        # 4. Warm 2-role bound planner CAN ack-pickup builder alias delivery AND conclude own standalone/builder discussions!
+        proj_c = self.root / "proj_r5_cli"
+        proj_c.mkdir()
+        stc = DocketStore(proj_c)
+        stc.init_db()
+        engc = DocketEngine(stc)
+        rc = engc.create_run("planner", title="C5", goal="C5", role_mode="2-role")
+        engc.add_milestone("planner", rc["run_id"], code="M1", title="M1")
+        engc.draft_contract("planner", rc["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        reg_p2 = register_session_hook(stc, role="planner", run_id=rc["run_id"], pane_id="w2:pU", harness_session_ref="ref-p2", state_dir=self.root / "st_c5")
+        with stc.write_tx() as conn:
+            conn.execute("UPDATE milestones SET max_correction_rounds = 1 WHERE run_id = ?", (rc["run_id"],))
+        engc.freeze_contract("planner", rc["run_id"], "M1", user_instruction="Go")
+        sha_b = stc.put_blob("prompt")
+        with stc.write_tx() as conn:
+            b2 = conn.execute("SELECT session_id, generation FROM sessions WHERE workflow_id = ? AND role = 'builder'", (rc["run_id"],)).fetchone()
+            ev_f = conn.execute("SELECT MAX(event_id) FROM events WHERE event_type = 'contract.frozen'").fetchone()[0]
+            dlv_b = new_id("dlv")
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'stop_hook', 'sent', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (dlv_b, ev_f, b2["session_id"], int(b2["generation"]), sha_b),
+            )
+        env_p2 = {**{k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}, "DOCKET_SESSION_ID": reg_p2["session_id"], "PYTHONPYCACHEPREFIX": str(self.root / "pyc")}
+        p_ack = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_c), "ack-pickup", "--delivery", dlv_b, "--session", b2["session_id"], "--generation", str(b2["generation"]), "--json"],
+            env=env_p2, capture_output=True, text=True,
+        )
+        self.assertEqual(p_ack.returncode, 0, p_ack.stdout + p_ack.stderr)
+
+        # Bound planner creates & concludes standalone discussion, CANNOT impersonate discuss post!
+        p_dc = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_c), "discuss", "create", "--topic", "Standalone", "--mode", "pair", "--participants-json", json.dumps([{"name": "a"}, {"name": "b"}]), "--json"],
+            env=env_p2, capture_output=True, text=True,
+        )
+        self.assertEqual(p_dc.returncode, 0, p_dc.stderr)
+        cid_s = json.loads(p_dc.stdout)["conversation_id"]
+        p_post_deny = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_c), "discuss", "post", "--conversation", cid_s, "--sender", "a", "--kind", "position", "--body", "hi"],
+            env=env_p2, capture_output=True, text=True,
+        )
+        self.assertNotEqual(p_post_deny.returncode, 0)
+        self.assertIn("SCOPE_MISMATCH", p_post_deny.stdout + p_post_deny.stderr)
+        p_concl_ok = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_c), "discuss", "conclude", "--conversation", cid_s, "--summary", "Resolved", "--json"],
+            env=env_p2, capture_output=True, text=True,
+        )
+        self.assertEqual(p_concl_ok.returncode, 0, p_concl_ok.stderr)
+
+        # 5. Stop hook does NOT overwrite in-flight pending/herdr_prompt, nor double-announce sent; launch lease prevents duplicate split!
+        with stc.write_tx() as conn:
+            ev_inflight = stc.emit_event(conn, "run", rc["run_id"], "contract.amended", milestone_id=f"{rc['run_id']}:M1", target_role="builder")
+            sha_inf = stc.put_blob("in flight")
+            conn.execute(
+                "INSERT INTO deliveries (delivery_id, event_id, session_id, generation, payload_blob_sha256, method, status, attempt, created_at, updated_at) VALUES ('dlv_inf', ?, ?, 1, ?, 'herdr_prompt', 'pending', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (ev_inflight, b2["session_id"], sha_inf),
+            )
+        wc, _ = watch_for_wake(stc, session_id=b2["session_id"], after_event_id=ev_inflight - 1, timeout=0.05)
+        self.assertEqual(wc, 0)
+
+        # Second Stop call on already-sent stop_hook also returns 0; launch_lease blocks duplicate pane split
+        with stc.write_tx() as conn:
+            ev_stop1 = stc.emit_event(conn, "run", rc["run_id"], "contract.amended", milestone_id=f"{rc['run_id']}:M1", target_role="builder")
+        wc_first, _ = watch_for_wake(stc, session_id=b2["session_id"], after_event_id=ev_stop1 - 1, timeout=0.05)
+        wc_second, _ = watch_for_wake(stc, session_id=b2["session_id"], after_event_id=ev_stop1 - 1, timeout=0.05)
+        self.assertEqual(wc_first, 3)
+        self.assertEqual(wc_second, 0)
+
+        split_lease_calls: list[str] = []
+        import threading
+        entered_split = threading.Event()
+        release_split = threading.Event()
+
+        def race_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if args[:2] == ["tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tab": {"tab_id": "t"}, "root_pane": {"pane_id": "w:p0"}}}), "")
+            if args[:2] == ["pane", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w:p0"}, {"pane_id": "w:pR"}]}}), "")
+            if args[:2] == ["pane", "split"]:
+                split_lease_calls.append("split")
+                entered_split.set()
+                release_split.wait(timeout=3.0)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w:pR"}}}), "")
+            if args[:2] == ["agent", "get"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "codex", "agent_status": "idle", "pane_id": "w:pR"}}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {}}), "")
+
+        sb_race = CollabEngine(st).create_spawn_batch("planner", workers=[{"worker_name": "racew", "harness": "codex", "brief": "Race"}])
+        with st.read_tx() as conn:
+            race_ses = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sb_race["spawns"][0]["session_id"],)).fetchone()
+        cond_r1 = Conductor(st, HerdrClient(proj, runner=race_runner), config_dir=self.root / "cfg_r5", state_dir=self.root / "st_r5")
+        cond_r2 = Conductor(st, HerdrClient(proj, runner=race_runner), config_dir=self.root / "cfg_r5", state_dir=self.root / "st_r5")
+        out_r1: list[dict[str, object]] = []
+        t1 = threading.Thread(target=lambda: out_r1.append(cond_r1.ensure_session_pane(race_ses)))
+        t1.start()
+        self.assertTrue(entered_split.wait(timeout=2.0))
+        res_r2 = cond_r2.ensure_session_pane(race_ses)
+        release_split.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(len(split_lease_calls), 1)
+        self.assertFalse(res_r2["ready"])
+
+        # Bound 3-role builder can conclude its own created discussion; bound reviewer decide requires round/revision/evidence pin!
+        proj_3b = self.root / "proj_3b"
+        proj_3b.mkdir()
+        st3b = DocketStore(proj_3b)
+        st3b.init_db()
+        eng3b = DocketEngine(st3b)
+        r3b = eng3b.create_run("planner", title="B3", goal="B3", role_mode="3-role")
+        eng3b.add_milestone("planner", r3b["run_id"], code="M1", title="M1")
+        eng3b.draft_contract("planner", r3b["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        eng3b.freeze_contract("planner", r3b["run_id"], "M1", user_instruction="Go")
+        with st3b.read_tx() as conn:
+            b3_sid = conn.execute("SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'builder'", (r3b["run_id"],)).fetchone()["session_id"]
+            r3_sid = conn.execute("SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'reviewer'", (r3b["run_id"],)).fetchone()["session_id"]
+        b3_reg = register_session_hook(st3b, session_id=b3_sid, pane_id="w3:pB", harness_session_ref="nat-3b", state_dir=self.root / "st_3b")
+        r3_reg = register_session_hook(st3b, session_id=r3_sid, pane_id="w3:pR", harness_session_ref="nat-3r", state_dir=self.root / "st_3b")
+        env_3b = {**{k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}, "DOCKET_SESSION_ID": b3_reg["session_id"], "PYTHONPYCACHEPREFIX": str(self.root / "pyc")}
+        p_b_dc = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_3b), "discuss", "create", "--run-id", r3b["run_id"], "--topic", "Diag", "--mode", "pair", "--participants-json", json.dumps([{"name": "x"}, {"name": "y"}]), "--json"],
+            env=env_3b, capture_output=True, text=True,
+        )
+        self.assertEqual(p_b_dc.returncode, 0, p_b_dc.stderr)
+        cid_b = json.loads(p_b_dc.stdout)["conversation_id"]
+        p_b_cc = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_3b), "discuss", "conclude", "--conversation", cid_b, "--summary", "Done", "--json"],
+            env=env_3b, capture_output=True, text=True,
+        )
+        self.assertEqual(p_b_cc.returncode, 0, p_b_cc.stderr)
+        eng3b.submit_round("builder", r3b["run_id"], "M1", summary="R1")
+        env_3r = {**{k: v for k, v in os.environ.items() if not k.startswith("DOCKET_")}, "DOCKET_SESSION_ID": r3_reg["session_id"], "PYTHONPYCACHEPREFIX": str(self.root / "pyc")}
+        p_dec_nopin = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_3b), "decide", "--run-id", r3b["run_id"], "--milestone", "M1", "--verdict", "approve", "--summary", "OK", "--probe-note", "OK"],
+            env=env_3r, capture_output=True, text=True,
+        )
+        self.assertNotEqual(p_dec_nopin.returncode, 0)
+        self.assertIn("DECIDE_PIN_REQUIRED", p_dec_nopin.stdout + p_dec_nopin.stderr)
+        p_dec_ok = subprocess.run(
+            [sys.executable, str(BIN_DOCKET), "--project", str(proj_3b), "decide", "--run-id", r3b["run_id"], "--milestone", "M1", "--verdict", "approve", "--summary", "OK", "--probe-note", "OK", "--round", "1", "--json"],
+            env=env_3r, capture_output=True, text=True,
+        )
+        self.assertEqual(p_dec_ok.returncode, 0, p_dec_ok.stderr)
+
+        # 6. grant_round + open dispute not_covered does NOT re-escalate on the same round!
+        lim_r5 = engc.add_limitation("planner", statement="Known lim", paths=["a.py"], rationale="ok", user_instruction="L")
+        engc.submit_round("builder", rc["run_id"], "M1", summary="R1")
+        engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Fix", probe_note="Tested", findings=[{"code": "D1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Fails"}])
+        engc.submit_round("builder", rc["run_id"], "M1", summary="R2")
+        esc_d = engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Still", probe_note="Tested", findings=[{"code": "D2", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug2", "observation": "fails", "paths": ["a.py"]}])
+        self.assertEqual(esc_d["milestone_status"], "escalated")
+        with stc.read_tx() as conn:
+            q_esc = conn.execute("SELECT code FROM questions WHERE run_id = ? AND kind = 'round_cap_escalation' AND status = 'open'", (rc["run_id"],)).fetchone()["code"]
+        engc.answer_question("human", rc["run_id"], q_esc, choice="grant_round", note="One more")
+        lim_id = lim_r5["limitation_id"]
+        engc.dispute_finding("builder", rc["run_id"], "M1", "D2", limitation_id=lim_id, note="Not covered?")
+        with stc.read_tx() as conn:
+            q_disp = conn.execute("SELECT code FROM questions WHERE run_id = ? AND kind = 'dispute_limitation' AND status = 'open'", (rc["run_id"],)).fetchone()["code"]
+        ans_nc = engc.answer_question("human", rc["run_id"], q_disp, choice="not_covered", note="Fix it")
+        self.assertEqual(ans_nc["milestone_status"], "changes_requested")
+
+        # 7. Cursor holds before unowned waiting escalation until planner registers!
+        proj_cur = self.root / "proj_r5_cur"
+        proj_cur.mkdir()
+        stcur = DocketStore(proj_cur)
+        stcur.init_db()
+        engcur = DocketEngine(stcur)
+        rcur = engcur.create_run("planner", title="Cur", goal="Cur", role_mode="3-role")
+        engcur.add_milestone("planner", rcur["run_id"], code="M1", title="M1")
+        engcur.draft_contract("planner", rcur["run_id"], "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
+        engcur.freeze_contract("planner", rcur["run_id"], "M1", user_instruction="Go")
+        engcur.submit_round("builder", rcur["run_id"], "M1", summary="Blocked", blocked=True)
+
+        def cur_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            args = argv[1:]
+            if args[:2] == ["agent", "get"]:
+                if args[2] == "w9:pC":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle", "pane_id": "w9:pC"}}}), "")
+                return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "agent_not_found", "message": "not found"}}))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"panes": [{"pane_id": "w9:pC"}]}}), "")
+
+        with stcur.read_tx() as conn:
+            ev_blk = conn.execute("SELECT event_id FROM events WHERE workflow_id = ? AND event_type = 'round.blocked'", (rcur["run_id"],)).fetchone()["event_id"]
+        cond_cur = Conductor(stcur, HerdrClient(proj_cur, runner=cur_runner), config_dir=self.root / "cfg_cur", state_dir=self.root / "st_cur")
+        s_hold = cond_cur.step(after_event_id=ev_blk - 1, auto_launch=True)
+        self.assertLess(s_hold["cursor"], ev_blk)
+        register_session_hook(stcur, role="planner", run_id=rcur["run_id"], pane_id="w9:pC", harness_session_ref="nat-cur", state_dir=self.root / "st_cur")
+        s_resumed = cond_cur.step(after_event_id=s_hold["cursor"], auto_launch=True)
+        self.assertGreaterEqual(s_resumed["cursor"], ev_blk)
+        self.assertTrue(any(d["agent_name"] == "planner" for d in s_resumed["deliveries"]))
 
 
 if __name__ == "__main__":

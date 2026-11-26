@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import json
 import os
 from pathlib import Path
 import re
@@ -11,8 +10,8 @@ import shutil
 import subprocess
 from typing import Any
 
-from .common import CHECKOUT_OWNER_FILE, atomic_write_bytes, ensure_private_dir, new_id, utc_now
-from .errors import StorageError, ValidationError
+from .common import ensure_private_dir, new_id, run_workdir_lock, utc_now
+from .errors import ConflictError, StorageError, ValidationError
 from .storage import DocketStore
 
 GIT_FIXED_CONFIG: tuple[str, ...] = (
@@ -57,12 +56,18 @@ def _resolve_effective_excludes_file(repo_path: Path, repo_env: dict[str, str]) 
         "config",
         "--includes",
         "--path",
+        "--null",
         "--get",
         "core.excludesFile",
         env=repo_env,
         timeout=5,
     )
-    if local_res.returncode == 0 and local_res.stdout.strip():
+    if local_res.returncode not in (0, 1):
+        raise StorageError(
+            "GIT_CONFIG_FAILED",
+            f"git config core.excludesFile failed: {local_res.stderr.strip()}",
+        )
+    if local_res.returncode == 0 and local_res.stdout.rstrip("\x00"):
         return None
 
     clean_env = {
@@ -70,16 +75,29 @@ def _resolve_effective_excludes_file(repo_path: Path, repo_env: dict[str, str]) 
         for k, v in os.environ.items()
         if k not in GIT_CALLER_ENV and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)
     }
-    res = subprocess.run(
-        ["git", "config", "--includes", "--path", "--get", "core.excludesFile"],
-        cwd=str(repo_path),
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    if res.returncode == 0 and res.stdout.strip():
-        return res.stdout.strip()
+    try:
+        res = subprocess.run(
+            ["git", "config", "--includes", "--path", "--null", "--get", "core.excludesFile"],
+            cwd=str(repo_path),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise StorageError("GIT_TIMEOUT", f"git config global excludes timed out: {exc}") from exc
+    except OSError as exc:
+        raise StorageError("GIT_CONFIG_FAILED", f"git config global excludes failed: {exc}") from exc
+    if res.returncode not in (0, 1):
+        raise StorageError(
+            "GIT_CONFIG_FAILED",
+            f"git config global core.excludesFile failed: {res.stderr.strip()}",
+        )
+    val = res.stdout.rstrip("\x00")
+    if res.returncode == 0 and val:
+        return val
     home_dir = Path(clean_env.get("HOME") or str(Path.home())).resolve()
     xdg_base = Path(clean_env.get("XDG_CONFIG_HOME") or (home_dir / ".config")).expanduser()
     xdg_ignore = xdg_base / "git" / "ignore"
@@ -110,17 +128,23 @@ def _run_git(
     input_data: bytes | str | None = None,
     extra_config: tuple[str, ...] | list[str] = (),
 ) -> subprocess.CompletedProcess[Any]:
-    return subprocess.run(
-        ["git", *GIT_FIXED_CONFIG, *extra_config, *args],
-        cwd=str(cwd),
-        env=env if env is not None else git_env(),
-        input=input_data,
-        capture_output=True,
-        text=text,
-        encoding="utf-8" if text else None,
-        errors="surrogateescape" if text else None,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            ["git", *GIT_FIXED_CONFIG, *extra_config, *args],
+            cwd=str(cwd),
+            env=env if env is not None else git_env(),
+            input=input_data,
+            capture_output=True,
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="surrogateescape" if text else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        sub = args[0] if args else "git"
+        raise StorageError("GIT_TIMEOUT", f"git {sub} timed out after {timeout}s.") from exc
+    except OSError as exc:
+        raise StorageError("GIT_EXEC_FAILED", f"Failed executing git: {exc}") from exc
 
 
 def inspect_repo(repo_root: Path | str) -> dict[str, str]:
@@ -404,6 +428,8 @@ def resolve_and_materialize_tree(
             )
         _materialize_tree_closure(store, repo_path, resolved_sha, env)
         return resolved_sha
+    except OSError as exc:
+        raise StorageError("GIT_CAPTURE_FAILED", f"Git capture filesystem error: {exc}") from exc
     finally:
         index_path.unlink(missing_ok=True)
 
@@ -513,6 +539,8 @@ def capture_tree(
             "common_dir": repo_info["common_dir"],
             "captured_at": utc_now(),
         }
+    except OSError as exc:
+        raise StorageError("GIT_CAPTURE_FAILED", f"Git capture filesystem error: {exc}") from exc
     finally:
         index_path.unlink(missing_ok=True)
 
@@ -577,13 +605,24 @@ def diff_trees(
             "diff_text": diff_bytes.decode("utf-8", errors="replace"),
             "changed_paths": changed_paths,
         }
+    except OSError as exc:
+        raise StorageError("GIT_CAPTURE_FAILED", f"Git capture filesystem error: {exc}") from exc
     finally:
         index_path.unlink(missing_ok=True)
 
 
-def _has_checkout_owner(target: Path) -> bool:
-    marker = target / CHECKOUT_OWNER_FILE
-    return target.is_dir() and not target.is_symlink() and marker.is_file() and not marker.is_symlink()
+def _is_recorded_managed_checkout(store: DocketStore, run_id: str | None, target: Path) -> bool:
+    """Verify target is an existing directory matching Docket's stored dev/ino ownership record."""
+    if not run_id or not target.is_dir() or target.is_symlink():
+        return False
+    rec = store.get_managed_checkout(run_id, target.name)
+    if not rec:
+        return False
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) == (int(rec.get("dev", -1)), int(rec.get("ino", -1)))
 
 
 def export_checkout(
@@ -594,6 +633,7 @@ def export_checkout(
     *,
     symlink_deps: bool = True,
     allow_managed_replace: bool = False,
+    allow_work_dir: bool = False,
     scope: str | None = None,
 ) -> Path:
     """Materialize an isolated clean checkout of tree_sha into dest_dir safely."""
@@ -608,10 +648,9 @@ def export_checkout(
     raw_work = store.data_root / "work"
     managed_checkouts = raw_checkouts.resolve()
     managed_work = raw_work.resolve()
-    is_managed = (
-        (not raw_checkouts.is_symlink() and target != managed_checkouts and target.is_relative_to(managed_checkouts))
-        or (not raw_work.is_symlink() and target != managed_work and target.is_relative_to(managed_work))
-    )
+    in_checkouts = not raw_checkouts.is_symlink() and target != managed_checkouts and target.is_relative_to(managed_checkouts)
+    in_work = not raw_work.is_symlink() and (target == managed_work or target.is_relative_to(managed_work))
+    is_managed = in_checkouts or in_work
 
     if target == repo_path or target == project_root:
         raise ValidationError("INVALID_CHECKOUT_DEST", "Cannot export checkout over source repository.")
@@ -625,20 +664,17 @@ def export_checkout(
             "INVALID_CHECKOUT_DEST",
             f"Checkout destination {target} cannot be inside source repository or project tree.",
         )
-
-    managed_replace = bool(allow_managed_replace and is_managed)
-    if managed_replace:
-        if target.exists() and not _has_checkout_owner(target):
-            raise ValidationError(
-                "DEST_ALREADY_EXISTS",
-                f"Managed checkout destination {target} exists without Docket ownership marker; remove it manually before replacing.",
-            )
-    else:
-        if target.exists():
-            raise ValidationError(
-                "DEST_ALREADY_EXISTS",
-                f"Checkout destination {target} already exists; choose a new directory path.",
-            )
+    managed_replace = bool(allow_managed_replace and in_checkouts and scope)
+    if not managed_replace and target.exists():
+        raise ValidationError(
+            "DEST_ALREADY_EXISTS",
+            f"Checkout destination {target} already exists; choose a new directory path.",
+        )
+    if not allow_managed_replace and not allow_work_dir and in_work:
+        raise ValidationError(
+            "INVALID_CHECKOUT_DEST",
+            f"Explicit checkout destination {target} cannot be inside Docket's managed work directory.",
+        )
 
     target.parent.mkdir(parents=True, exist_ok=True)
     reserved_explicit = False
@@ -652,88 +688,104 @@ def export_checkout(
                 f"Checkout destination {target} already exists; choose a new directory path.",
             ) from exc
 
-    staging = target.parent / f".docket-exp-{new_id()}"
-    staging.mkdir(mode=0o700)
-    os.chmod(staging, 0o700)
-
     index_path = _work_index_path(store, "exp", scope=scope)
     env = private_git_env(store, repo_info, index_path)
     filter_args = _repo_filter_disable_args(repo_path, env, git_dir=repo_info.get("git_dir"))
-    backup: Path | None = None
-    try:
-        r_read = _run_git(repo_path, "read-tree", tree_sha, env=env, extra_config=filter_args)
-        if r_read.returncode != 0:
-            raise StorageError(
-                "GIT_EXPORT_FAILED",
-                f"git read-tree {tree_sha} failed: {r_read.stderr.strip()}",
-            )
-        prefix = str(staging)
-        if not prefix.endswith(os.sep):
-            prefix += os.sep
-        r_chk = _run_git(
-            repo_path, "checkout-index", "-a", "-f", f"--prefix={prefix}", env=env, extra_config=filter_args
-        )
-        if r_chk.returncode != 0:
-            raise StorageError(
-                "GIT_EXPORT_FAILED",
-                f"git checkout-index failed: {r_chk.stderr.strip()}",
-            )
 
-        if symlink_deps:
-            for dep_name in SHARED_DEP_DIRS:
-                src_dep = repo_path / dep_name
-                dst_dep = staging / dep_name
-                if not src_dep.is_dir() or dst_dep.exists() or dst_dep.is_symlink():
-                    continue
-                resolved_src = src_dep.resolve()
+    def _materialize() -> None:
+        nonlocal reserved_explicit
+        staging = target.parent / f".docket-exp-{new_id()}"
+        staging.mkdir(mode=0o700)
+        os.chmod(staging, 0o700)
+        backup: Path | None = None
+        try:
+            r_read = _run_git(repo_path, "read-tree", tree_sha, env=env, extra_config=filter_args)
+            if r_read.returncode != 0:
+                raise StorageError(
+                    "GIT_EXPORT_FAILED",
+                    f"git read-tree {tree_sha} failed: {r_read.stderr.strip()}",
+                )
+            prefix = str(staging)
+            if not prefix.endswith(os.sep):
+                prefix += os.sep
+            r_chk = _run_git(
+                repo_path, "checkout-index", "-a", "-f", f"--prefix={prefix}", env=env, extra_config=filter_args
+            )
+            if r_chk.returncode != 0:
+                raise StorageError(
+                    "GIT_EXPORT_FAILED",
+                    f"git checkout-index failed: {r_chk.stderr.strip()}",
+                )
+
+            if symlink_deps:
+                for dep_name in SHARED_DEP_DIRS:
+                    src_dep = repo_path / dep_name
+                    dst_dep = staging / dep_name
+                    if not src_dep.is_dir() or dst_dep.exists() or dst_dep.is_symlink():
+                        continue
+                    resolved_src = src_dep.resolve()
+                    try:
+                        resolved_src.relative_to(repo_path)
+                    except ValueError:
+                        continue
+                    dst_dep.symlink_to(resolved_src)
+
+            if managed_replace:
+                assert scope is not None
+                with store.read_tx() as conn:
+                    run_row = conn.execute(
+                        "SELECT status FROM runs WHERE run_id = ?", (scope,)
+                    ).fetchone()
+                    if run_row is not None and run_row["status"] != "active":
+                        raise ConflictError(
+                            "RUN_NOT_ACTIVE",
+                            f"Cannot publish managed checkout after run {scope!r} is {run_row['status']!r}.",
+                        )
+                if target.exists():
+                    if not _is_recorded_managed_checkout(store, scope, target):
+                        raise ValidationError(
+                            "DEST_ALREADY_EXISTS",
+                            f"Managed checkout destination {target} exists without Docket ownership record; remove it manually before replacing.",
+                        )
+                    backup = target.parent / f".docket-bak-{new_id()}"
+                    os.replace(target, backup)
+                os.replace(staging, target)
+                st = os.lstat(target)
+                store.register_managed_checkout(scope, target.name, st.st_dev, st.st_ino, tree_sha)
+            else:
                 try:
-                    resolved_src.relative_to(repo_path)
-                except ValueError:
-                    continue
-                dst_dep.symlink_to(resolved_src)
-
-        if managed_replace:
-            atomic_write_bytes(
-                staging / CHECKOUT_OWNER_FILE,
-                (json.dumps({"docket_managed": True, "name": target.name, "tree_sha": tree_sha}) + "\n").encode("utf-8"),
-                mode=0o600,
-            )
-            if target.exists():
-                if not _has_checkout_owner(target):
-                    raise ValidationError(
-                        "DEST_ALREADY_EXISTS",
-                        f"Managed checkout destination {target} exists without Docket ownership marker; remove it manually before replacing.",
-                    )
-                backup = target.parent / f".docket-bak-{new_id()}"
-                os.replace(target, backup)
-            os.replace(staging, target)
+                    os.rename(staging, target)
+                    reserved_explicit = False
+                except OSError as exc:
+                    if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR}:
+                        raise ValidationError(
+                            "DEST_ALREADY_EXISTS",
+                            f"Checkout destination {target} was populated concurrently; refusing overwrite.",
+                        ) from exc
+                    raise
+        except BaseException:
+            if backup is not None and backup.exists() and not target.exists():
+                try:
+                    os.replace(backup, target)
+                except OSError:
+                    pass
+            if reserved_explicit:
+                try:
+                    target.rmdir()
+                except OSError:
+                    pass
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         else:
-            try:
-                os.rename(staging, target)
-                reserved_explicit = False
-            except OSError as exc:
-                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EISDIR}:
-                    raise ValidationError(
-                        "DEST_ALREADY_EXISTS",
-                        f"Checkout destination {target} was populated concurrently; refusing overwrite.",
-                    ) from exc
-                raise
-    except BaseException:
-        if backup is not None and backup.exists() and not target.exists():
-            try:
-                os.replace(backup, target)
-            except OSError:
-                pass
-        if reserved_explicit:
-            try:
-                target.rmdir()
-            except OSError:
-                pass
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    else:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+
+    try:
+        if managed_replace and scope:
+            with run_workdir_lock(store.data_root, scope):
+                _materialize()
+        else:
+            _materialize()
     finally:
         index_path.unlink(missing_ok=True)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,11 @@ _STRIP_GIT_GATE_ENV: frozenset[str] = frozenset(
         "GIT_COMMON_DIR",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
     }
 )
 
@@ -33,7 +39,9 @@ def _isolated_cmd_env(cwd: Path) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("DOCKET_") and k not in _STRIP_GIT_GATE_ENV
+        if not k.startswith("DOCKET_")
+        and k not in _STRIP_GIT_GATE_ENV
+        and not re.fullmatch(r"GIT_CONFIG_(KEY|VALUE)_\d+", k)
     }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("PIP_CACHE_DIR", str(cwd / ".docket-tmp-pip-cache"))
@@ -150,8 +158,8 @@ def run_fix_fail_before_gate(
     cand_dir = work_root / f"{tag}-cand"
 
     try:
-        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, scope=scope)
-        export_checkout(store, repo_info, candidate_tree, cand_dir, symlink_deps=True, scope=scope)
+        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, allow_work_dir=True, scope=scope)
+        export_checkout(store, repo_info, candidate_tree, cand_dir, symlink_deps=True, allow_work_dir=True, scope=scope)
 
         checks: list[dict[str, Any]] = []
         any_failed = False
@@ -209,6 +217,7 @@ def probe_baseline(
     cmd: str,
     *,
     timeout: int = 60,
+    symlink_deps: bool = False,
     scope: str | None = None,
 ) -> dict[str, Any]:
     """Run a diagnostic probe against an isolated export of baseline_tree."""
@@ -216,7 +225,9 @@ def probe_baseline(
     work_root = ensure_private_dir(work_base)
     base_dir = work_root / f"probe-{new_id()}"
     try:
-        export_checkout(store, repo_info, baseline_tree, base_dir, symlink_deps=True, scope=scope)
+        export_checkout(
+            store, repo_info, baseline_tree, base_dir, symlink_deps=symlink_deps, allow_work_dir=True, scope=scope
+        )
         exit_code, output, timed_out = _run_shell_cmd(cmd, base_dir, timeout)
         infra_error = bool(timed_out or exit_code in (126, 127))
         return {

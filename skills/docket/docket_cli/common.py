@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -10,7 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-from typing import Any
+from typing import Any, Iterator
 
 VERSION = "2.0.0-dev"
 SCHEMA_VERSION = 3
@@ -100,6 +102,29 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     _fsync_dir(path.parent)
 
 
+@contextmanager
+def run_workdir_lock(data_root: Path, run_id: str) -> Iterator[None]:
+    """Serialize managed checkout publication and run cleanup per run_id."""
+    if data_root.is_symlink():
+        yield
+        return
+    lock_dir = data_root / "work"
+    if lock_dir.is_symlink():
+        yield
+        return
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f".run-{re.sub(r'[^A-Za-z0-9_.-]', '_', run_id)}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
     if not target.exists():
         return False
@@ -110,48 +135,78 @@ def _remove_dir_tree(target: Path, errors: list[str]) -> bool:
     return not target.exists()
 
 
-def cleanup_run_workdirs(data_root: Path, run_id: str) -> dict[str, Any]:
-    """Remove owned --checkout exports and run-scoped work directory for run_id only."""
+def cleanup_run_workdirs(
+    data_root: Path,
+    run_id: str,
+    *,
+    managed_records: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Remove Docket-owned managed checkout exports (verified by dev/ino) and run work dir for run_id."""
     errors: list[str] = []
-    checkouts_root = data_root / "checkouts"
-    work_root = data_root / "work"
+    removed_managed_names: list[str] = []
     removed_checkout = False
-
-    if checkouts_root.is_symlink():
-        errors.append(f"{checkouts_root}: symlinked checkouts root skipped")
-    else:
-        chk_dir = checkouts_root / run_id
-        if chk_dir.is_symlink():
-            errors.append(f"{chk_dir}: symlinked run checkout directory skipped")
-        elif chk_dir.is_dir():
-            for child in sorted(chk_dir.iterdir()):
-                if child.is_symlink() or not child.is_dir():
-                    continue
-                marker = child / CHECKOUT_OWNER_FILE
-                if marker.is_file() and not marker.is_symlink():
-                    if _remove_dir_tree(child, errors):
-                        removed_checkout = True
-            try:
-                if not any(chk_dir.iterdir()):
-                    chk_dir.rmdir()
-                    removed_checkout = True
-            except OSError:
-                pass
-
     removed_work = False
-    if work_root.is_symlink():
-        errors.append(f"{work_root}: symlinked work root skipped")
-    else:
-        run_work_dir = work_root / run_id
-        if run_work_dir.is_symlink():
-            errors.append(f"{run_work_dir}: symlinked run work directory skipped")
+    records = managed_records or {}
+
+    with run_workdir_lock(data_root, run_id):
+        checkouts_root = data_root / "checkouts"
+        work_root = data_root / "work"
+
+        if checkouts_root.is_symlink():
+            errors.append(f"{checkouts_root}: symlinked checkouts root skipped")
         else:
-            removed_work = _remove_dir_tree(run_work_dir, errors)
+            chk_dir = checkouts_root / run_id
+            if chk_dir.is_symlink():
+                errors.append(f"{chk_dir}: symlinked run checkout directory skipped")
+            elif chk_dir.is_dir():
+                for child in sorted(chk_dir.iterdir()):
+                    if child.is_symlink():
+                        continue
+                    if child.is_file() and child.name.startswith(".") and child.name.endswith(".docket-owner"):
+                        # Remove orphaned legacy v2-r2 sibling markers whose checkout dir is gone.
+                        target_name = child.name[1 : -len(".docket-owner")]
+                        if target_name and not (chk_dir / target_name).exists():
+                            try:
+                                child.unlink()
+                                removed_checkout = True
+                            except OSError as exc:
+                                errors.append(f"{child}: {exc}")
+                        continue
+                    if not child.is_dir():
+                        continue
+                    rec = records.get(child.name)
+                    if not rec:
+                        continue
+                    try:
+                        st = os.lstat(child)
+                    except OSError as exc:
+                        errors.append(f"{child}: {exc}")
+                        continue
+                    if (st.st_dev, st.st_ino) == (int(rec.get("dev", -1)), int(rec.get("ino", -1))):
+                        if _remove_dir_tree(child, errors):
+                            removed_checkout = True
+                            removed_managed_names.append(child.name)
+                try:
+                    if not any(chk_dir.iterdir()):
+                        chk_dir.rmdir()
+                        removed_checkout = True
+                except OSError:
+                    pass
+
+        if work_root.is_symlink():
+            errors.append(f"{work_root}: symlinked work root skipped")
+        else:
+            run_work_dir = work_root / run_id
+            if run_work_dir.is_symlink():
+                errors.append(f"{run_work_dir}: symlinked run work directory skipped")
+            else:
+                removed_work = _remove_dir_tree(run_work_dir, errors)
 
     return {
         "run_id": run_id,
         "removed_checkout": removed_checkout,
         "removed_work": removed_work,
+        "removed_managed_names": removed_managed_names,
         "errors": errors,
     }
 

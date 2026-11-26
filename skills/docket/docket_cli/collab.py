@@ -149,15 +149,20 @@ class CollabEngine:
             r_id, m_id, linked_phase = self._validate_run_link(conn, run_id, milestone_ref, phase)
             conv_id = self._next_prefixed_code(conn, "conversations", "conversation_id", "D")
             first_floor = norm_parts[0]["name"]
+            creator_sid = (
+                str(self.store.bound_session["session_id"])
+                if self.store.bound_session is not None
+                else None
+            )
             now = utc_now()
             conn.execute(
                 """
                 INSERT INTO conversations (
                     conversation_id, run_id, milestone_id, phase, mode, topic,
                     brief_blob_sha256, participants_json, floor_holder,
-                    round_number, max_rounds, status, dissent_json, revision,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', 1, ?, ?)
+                    round_number, max_rounds, status, dissent_json, creator_session_id,
+                    revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', ?, 1, ?, ?)
                 """,
                 (
                     conv_id,
@@ -170,6 +175,7 @@ class CollabEngine:
                     canonical_json(norm_parts),
                     first_floor,
                     int(max_rounds),
+                    creator_sid,
                     now,
                     now,
                 ),
