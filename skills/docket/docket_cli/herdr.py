@@ -8,7 +8,7 @@ import subprocess
 from typing import Any, Callable
 
 from .catalog import load_catalog, resolve_config_dir
-from .common import new_id, utc_now
+from .common import new_id, normalize_herdr_name, utc_now
 from .errors import DocketError, NotFoundError
 from .storage import DocketStore
 
@@ -182,6 +182,7 @@ def deliver_to_session(
         raise NotFoundError("SESSION_NOT_FOUND", f"Session {session_id!r} not found.")
 
     agent_name = str(ses["agent_name"])
+    herdr_name = normalize_herdr_name(agent_name)
     pane_id = ses["pane_id"]
     generation = int(ses["generation"])
 
@@ -207,9 +208,9 @@ def deliver_to_session(
     pane_excerpt = ""
 
     try:
-        herdr.prompt_agent(agent_name, payload_text)
+        herdr.prompt_agent(herdr_name, payload_text)
         try:
-            info = herdr.get_agent(agent_name)
+            info = herdr.get_agent(herdr_name)
             turn_confirmed = _agent_is_busy(info)
         except HerdrError:
             turn_confirmed = False

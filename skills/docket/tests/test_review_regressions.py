@@ -20,8 +20,11 @@ if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
 from docket_cli.cli import build_parser
+from docket_cli.common import normalize_herdr_name
+from docket_cli.conductor import Conductor
 from docket_cli.engine import DocketEngine
 from docket_cli.errors import ConflictError, ValidationError
+from docket_cli.herdr import HerdrClient
 from docket_cli.storage import DocketStore
 
 
@@ -361,6 +364,90 @@ class SolReviewRegressionTests(unittest.TestCase):
         for s in samples:
             args = parser.parse_args(shlex.split(s))
             self.assertTrue(args.cmd)
+
+    def test_herdr_agent_names_are_normalized_across_engine_and_conductor(self) -> None:
+        self.assertEqual(normalize_herdr_name("M1-reviewer"), "m1-reviewer")
+        self.assertEqual(normalize_herdr_name("1A/Worker Name!"), "a-1a-worker-name")
+        long_norm = normalize_herdr_name("Very_Long_Milestone_Code_M1234567890_Reviewer")
+        self.assertLessEqual(len(long_norm), 32)
+        self.assertRegex(long_norm, r"^[a-z][a-z0-9_-]{0,31}$")
+
+        run = self.engine.create_run(
+            "planner",
+            title="Lowercase agents",
+            goal="Verify Herdr name compatibility",
+            role_mode="2-role",
+            repo_root=str(self.repo),
+            reviewer_harness="codex",
+            reviewer_model="gpt-6.2-sol",
+        )
+        rid = run["run_id"]
+        self.engine.add_milestone("planner", rid, code="M1", title="Upper milestone code")
+        self.engine.draft_contract(
+            "planner",
+            rid,
+            "M1",
+            summary="Verify lowercased Herdr session names",
+            criteria=[
+                {
+                    "criterion_id": "C1",
+                    "kind": "feature",
+                    "description": "Sessions start cleanly in Herdr",
+                    "boundary_check": "assert True",
+                }
+            ],
+            boundary_rows=_clear_rows(),
+        )
+        self.engine.freeze_contract("planner", rid, "M1", user_instruction="Freeze")
+        snap = self.engine.get_snapshot(run_id=rid)
+        ses_names = {s["role"]: s["agent_name"] for s in snap["runs"][0]["milestones"][0]["sessions"]}
+        self.assertEqual(ses_names["builder"], "m1-builder")
+        self.assertEqual(ses_names["reviewer"], "m1-reviewer")
+
+        rep = self.engine.handoff_milestone(
+            "planner",
+            rid,
+            "M1",
+            role="reviewer",
+            harness="codex",
+            model="gpt-6.2-sol",
+            reason="Refresh session",
+        )
+        snap2 = self.engine.get_snapshot(run_id=rid)
+        g2_ses = [s for s in snap2["runs"][0]["milestones"][0]["sessions"] if s["generation"] == 2][0]
+        self.assertEqual(g2_ses["agent_name"], "m1-reviewer-g2")
+
+        # Also ensure Conductor normalizes legacy/uppercase DB names at Herdr boundary
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(argv)
+            if argv[:3] == ["herdr", "tab", "list"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"tabs": []}}), "")
+            if argv[:3] == ["herdr", "tab", "create"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"root_pane": {"pane_id": "w9:p1"}}}), "")
+            if argv[:3] == ["herdr", "pane", "split"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"pane": {"pane_id": "w9:p2"}}}), "")
+            if argv[:3] == ["herdr", "agent", "get"]:
+                if len([c for c in seen_cmds if c[:3] == ["herdr", "agent", "get"]]) == 1:
+                    return subprocess.CompletedProcess(argv, 1, "", json.dumps({"error": {"code": "not_found", "message": "not found"}}))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agent": {"agent_status": "working", "pane_id": "w9:p2"}}}), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"ok": True}}), "")
+
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET agent_name = 'M1-REVIEWER' WHERE session_id = ?",
+                (rep["session_id"],),
+            )
+            ev_id = self.store.emit_event(conn, "run", rid, "round.submitted", milestone_id=f"{rid}:M1", target_role="reviewer")
+
+        conductor = Conductor(self.store, HerdrClient(self.repo, runner=fake_runner))
+        res = conductor.step(after_event_id=ev_id - 1)
+        self.assertEqual(res["launched"][0]["ready"], True)
+        start_cmds = [c for c in seen_cmds if c[:3] == ["herdr", "agent", "start"]]
+        prompt_cmds = [c for c in seen_cmds if c[:3] == ["herdr", "agent", "prompt"]]
+        self.assertEqual(start_cmds[0][3], "m1-reviewer")
+        self.assertEqual(prompt_cmds[0][3], "m1-reviewer")
 
 
 if __name__ == "__main__":

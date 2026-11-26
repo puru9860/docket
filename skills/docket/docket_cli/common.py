@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 from typing import Any
@@ -100,3 +101,24 @@ def cleanup_run_workdirs(data_root: Path, run_id: str) -> dict[str, Any]:
         "removed_checkout": removed_checkout,
         "removed_work": removed_work,
     }
+
+
+_HERDR_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def normalize_herdr_name(raw_name: str) -> str:
+    """Normalize a logical agent name into a valid Herdr identifier."""
+    candidate = str(raw_name or "").strip()
+    if _HERDR_NAME_RE.fullmatch(candidate):
+        return candidate
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", candidate.lower()).strip("-_")
+    if not cleaned:
+        cleaned = "agent"
+    if not cleaned[0].isalpha():
+        cleaned = f"a-{cleaned}"
+    if len(cleaned) <= 32 and _HERDR_NAME_RE.fullmatch(cleaned):
+        return cleaned
+    suffix = sha256_bytes(candidate.encode("utf-8"))[:6]
+    prefix = cleaned[: 32 - 1 - len(suffix)].rstrip("-_") or "agent"
+    return f"{prefix}-{suffix}"
+

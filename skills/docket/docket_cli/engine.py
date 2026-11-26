@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from .auth import authorize
-from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, sha256_bytes, sha256_json, utc_now
+from .common import canonical_json, cleanup_run_workdirs, ensure_private_dir, new_id, normalize_herdr_name, sha256_bytes, sha256_json, utc_now
 from .errors import ConflictError, NotFoundError, ValidationError
 from .evidence import capture_tree, diff_trees, export_checkout, inspect_repo
 from .gates import probe_baseline, run_fix_fail_before_gate, run_verify_commands
@@ -415,12 +415,12 @@ class DocketEngine:
             "builder": (
                 ms_row["builder_harness"] or run_row["planner_harness"],
                 ms_row["builder_model"] or run_row["planner_model"],
-                f"{ms_row['code']}-builder",
+                normalize_herdr_name(f"{ms_row['code']}-builder"),
             ),
             "reviewer": (
                 ms_row["reviewer_harness"] or run_row["reviewer_harness"],
                 ms_row["reviewer_model"] or run_row["reviewer_model"],
-                f"{ms_row['code']}-reviewer",
+                normalize_herdr_name(f"{ms_row['code']}-reviewer"),
             ),
         }
         for role, (harness, model, agent_name) in defaults.items():
@@ -2734,7 +2734,7 @@ class DocketEngine:
                     run_id,
                     milestone_id,
                     role,
-                    f"{ms_row['code']}-{role}-g{new_gen}",
+                    normalize_herdr_name(f"{ms_row['code']}-{role}-g{new_gen}"),
                     harness.strip(),
                     model.strip(),
                     new_gen,

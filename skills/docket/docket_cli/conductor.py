@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from .collab import CollabEngine
-from .common import sha256_bytes, utc_now
+from .common import normalize_herdr_name, sha256_bytes, utc_now
 from .engine import DocketEngine
 from .errors import DocketError
 from .herdr import HerdrClient, HerdrError, build_launch_args, deliver_to_session
@@ -75,6 +75,7 @@ class Conductor:
         """Split/reuse a visible Herdr pane, start interactive agent, and register hook routing."""
         session_id = str(ses["session_id"])
         agent_name = str(ses["agent_name"])
+        herdr_name = normalize_herdr_name(agent_name)
         harness = str(ses["harness"] or "").strip()
         model = str(ses["model"] or "").strip() or None
         if not harness:
@@ -117,7 +118,7 @@ class Conductor:
 
         existing_info: dict[str, Any] = {}
         try:
-            existing_info = self.herdr.get_agent(agent_name)
+            existing_info = self.herdr.get_agent(herdr_name)
         except HerdrError:
             existing_info = {}
 
@@ -141,7 +142,7 @@ class Conductor:
         else:
             launch_args = build_launch_args(harness, model, config_dir=self.config_dir)
             try:
-                self.herdr.start_agent(agent_name, harness, pane_id, launch_args=launch_args)
+                self.herdr.start_agent(herdr_name, harness, pane_id, launch_args=launch_args)
             except HerdrError as exc:
                 if exc.code != "agent_not_ready":
                     raise
@@ -161,7 +162,7 @@ class Conductor:
                 }
 
         harness_ref: str | None = None
-        for target in (agent_name, pane_id):
+        for target in (herdr_name, pane_id):
             try:
                 agent_info = self.herdr.get_agent(target)
                 if _agent_status_str(agent_info) == "blocked":
@@ -394,8 +395,9 @@ class Conductor:
             if dlv_id in freshly_delivered_ids:
                 continue
             agent_name = str(row["agent_name"])
+            herdr_name = normalize_herdr_name(agent_name)
             try:
-                info = self.herdr.get_agent(agent_name)
+                info = self.herdr.get_agent(herdr_name)
             except HerdrError:
                 continue
             if not _session_is_idle(info):
@@ -403,8 +405,8 @@ class Conductor:
 
             payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
             try:
-                self.herdr.prompt_agent(agent_name, payload_text)
-                after_info = self.herdr.get_agent(agent_name)
+                self.herdr.prompt_agent(herdr_name, payload_text)
+                after_info = self.herdr.get_agent(herdr_name)
                 confirmed = _session_is_busy(after_info)
                 new_status = "started" if confirmed else "sent"
                 err = None
