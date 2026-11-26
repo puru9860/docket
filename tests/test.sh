@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Regression suite for docket. Run: tests/test.sh
-# Tests run in reusable worker processes (DOCKET_TEST_JOBS, default available CPUs);
-# DOCKET_TEST_JOBS=1 runs them in one worker. A test running longer than
-# DOCKET_TEST_TIMEOUT seconds (default 300) is killed and reported as an error.
+# Regression suite for Docket V2. Run: tests/test.sh
 set -eu
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/docket-pycache" \
-  python3 "$ROOT/tests/parallel.py" "$ROOT/skills/docket/tests"
+PYCACHE_DIR="${TMPDIR:-/tmp}/docket-pycache"
+
+PYTHONPYCACHEPREFIX="$PYCACHE_DIR" \
+  python3 -m unittest discover -s "$ROOT/skills/docket/tests" -p "test_*.py" -v
+
+if find "$ROOT/skills/docket" "$ROOT/tests" -name "__pycache__" -o -name "*.pyc" | grep -q .; then
+  echo "ERROR: unexpected __pycache__ or .pyc files found inside skills/docket or tests" >&2
+  find "$ROOT/skills/docket" "$ROOT/tests" -name "__pycache__" -o -name "*.pyc" >&2
+  exit 1
+fi

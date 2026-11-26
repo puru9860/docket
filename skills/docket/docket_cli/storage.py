@@ -1,0 +1,731 @@
+"""SQLite WAL state store and content-addressed blob storage for Docket V2."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import random
+import re
+import sqlite3
+import time
+from typing import Any, Callable, Iterator
+
+from .common import (
+    SCHEMA_VERSION,
+    atomic_write_bytes,
+    canonical_json,
+    ensure_private_dir,
+    new_id,
+    sha256_bytes,
+    sha256_json,
+    utc_now,
+)
+from .errors import IdempotencyError, StorageError
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+CORE_TABLES: tuple[str, ...] = (
+    "schema_meta",
+    "runs",
+    "milestones",
+    "contracts",
+    "criteria",
+    "boundary_rows",
+    "rounds",
+    "findings",
+    "questions",
+    "accepted_limitations",
+    "conversations",
+    "messages",
+    "spawns",
+    "sessions",
+    "deliveries",
+    "operations",
+    "events",
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    role_mode TEXT NOT NULL CHECK (role_mode IN ('2-role', '3-role')),
+    authority_mode TEXT NOT NULL CHECK (authority_mode IN ('planner-proxy', 'direct-ui', 'os-isolated')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'completed', 'cancelled')),
+    repo_root TEXT,
+    planner_harness TEXT,
+    planner_model TEXT,
+    reviewer_harness TEXT,
+    reviewer_model TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS milestones (
+    milestone_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    code TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'planning',
+            'critique',
+            'building',
+            'submitted',
+            'changes_requested',
+            'holding_for_user',
+            'escalated',
+            'approved',
+            'cancelled'
+        )
+    ),
+    builder_harness TEXT,
+    builder_model TEXT,
+    reviewer_harness TEXT,
+    reviewer_model TEXT,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    active_contract_id TEXT,
+    frozen_contract_id TEXT,
+    baseline_tree TEXT,
+    baseline_ref_json TEXT,
+    current_round INTEGER NOT NULL DEFAULT 0,
+    correction_rounds INTEGER NOT NULL DEFAULT 0,
+    max_correction_rounds INTEGER NOT NULL DEFAULT 2 CHECK (max_correction_rounds >= 0),
+    hold_reason TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (run_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS contracts (
+    contract_id TEXT PRIMARY KEY,
+    milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    status TEXT NOT NULL CHECK (
+        status IN ('draft', 'critique_pending', 'critiqued', 'frozen', 'superseded')
+    ),
+    summary TEXT NOT NULL,
+    checklist_json TEXT NOT NULL DEFAULT '[]',
+    verify_cmds_json TEXT NOT NULL DEFAULT '[]',
+    critique_required INTEGER NOT NULL DEFAULT 0 CHECK (critique_required IN (0, 1)),
+    critique_triggers_json TEXT NOT NULL DEFAULT '[]',
+    critique_override TEXT CHECK (critique_override IS NULL OR critique_override IN ('skip', 'force')),
+    critique_notes TEXT,
+    contract_sha256 TEXT NOT NULL,
+    frozen_by TEXT,
+    frozen_instruction TEXT,
+    frozen_at TEXT,
+    is_post_freeze_amendment INTEGER NOT NULL DEFAULT 0 CHECK (is_post_freeze_amendment IN (0, 1)),
+    amendment_reason TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (milestone_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS criteria (
+    criterion_pk TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+    criterion_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('feature', 'fix')),
+    description TEXT NOT NULL,
+    boundary_check TEXT NOT NULL,
+    supersedes_limitation_id TEXT,
+    UNIQUE (contract_id, criterion_id)
+);
+
+CREATE TABLE IF NOT EXISTS boundary_rows (
+    row_id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    entry_point TEXT NOT NULL,
+    state_read TEXT NOT NULL,
+    write_side_effect TEXT NOT NULL,
+    overlapping_actor TEXT NOT NULL,
+    distinguishing_check TEXT NOT NULL,
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    trigger_facts_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (contract_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS rounds (
+    round_id TEXT PRIMARY KEY,
+    milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+    contract_id TEXT NOT NULL REFERENCES contracts(contract_id),
+    round_number INTEGER NOT NULL CHECK (round_number >= 1),
+    kind TEXT NOT NULL CHECK (kind IN ('initial', 'correction', 'blocked')),
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'submitted',
+            'blocked',
+            'approved',
+            'changes_requested',
+            'holding_for_user',
+            'escalated',
+            'cancelled'
+        )
+    ),
+    submitted_by TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    candidate_tree TEXT,
+    diff_blob_sha256 TEXT,
+    changed_paths_json TEXT NOT NULL DEFAULT '[]',
+    verify_status TEXT NOT NULL CHECK (verify_status IN ('not_run', 'passed', 'failed', 'skipped')),
+    verify_log_blob_sha256 TEXT,
+    fix_gate_json TEXT,
+    evidence_sha256 TEXT NOT NULL,
+    verdict TEXT CHECK (
+        verdict IS NULL OR verdict IN ('approve', 'changes_requested', 'holding_for_user', 'escalated')
+    ),
+    verdict_by TEXT,
+    verdict_summary TEXT,
+    probe_note TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE (milestone_id, round_number)
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    finding_id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES rounds(round_id),
+    milestone_id TEXT NOT NULL REFERENCES milestones(milestone_id),
+    code TEXT NOT NULL,
+    bucket TEXT NOT NULL CHECK (bucket IN ('in_scope_defect', 'holding_question', 'queued_note')),
+    criterion_id TEXT,
+    title TEXT NOT NULL,
+    observation TEXT NOT NULL,
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    baseline_reproduced INTEGER NOT NULL DEFAULT 0 CHECK (baseline_reproduced IN (0, 1)),
+    limitation_id TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN ('open', 'carried_regression', 'disputed', 'dropped_covered', 'resolved', 'queued')
+    ),
+    resolution_note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (round_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS accepted_limitations (
+    limitation_id TEXT PRIMARY KEY,
+    statement TEXT NOT NULL,
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    failure_signature TEXT NOT NULL DEFAULT '',
+    rationale TEXT NOT NULL,
+    accepted_by TEXT NOT NULL,
+    accepted_instruction TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'retired')),
+    retired_by TEXT,
+    retired_reason TEXT,
+    retired_at TEXT,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS questions (
+    question_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    milestone_id TEXT REFERENCES milestones(milestone_id),
+    code TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (
+        kind IN (
+            'plan_decision',
+            'holding_question',
+            'dispute_limitation',
+            'blocked_escalation',
+            'round_cap_escalation'
+        )
+    ),
+    finding_id TEXT REFERENCES findings(finding_id),
+    limitation_id TEXT REFERENCES accepted_limitations(limitation_id),
+    prompt TEXT NOT NULL,
+    proposed_default TEXT,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'cancelled')),
+    answer_choice TEXT,
+    answer_note TEXT,
+    answered_by TEXT,
+    answered_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (run_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES runs(run_id),
+    milestone_id TEXT REFERENCES milestones(milestone_id),
+    phase TEXT CHECK (phase IS NULL OR phase IN ('plan', 'build', 'review')),
+    mode TEXT NOT NULL CHECK (mode IN ('pair', 'group')),
+    topic TEXT NOT NULL,
+    brief_blob_sha256 TEXT,
+    participants_json TEXT NOT NULL,
+    floor_holder TEXT,
+    round_number INTEGER NOT NULL DEFAULT 1 CHECK (round_number >= 1),
+    max_rounds INTEGER NOT NULL DEFAULT 4 CHECK (max_rounds >= 1),
+    status TEXT NOT NULL CHECK (status IN ('open', 'concluded', 'cancelled')),
+    conclusion_summary TEXT,
+    dissent_json TEXT NOT NULL DEFAULT '[]',
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    round_number INTEGER NOT NULL CHECK (round_number >= 1),
+    sender TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (
+        kind IN ('position', 'question', 'proposal', 'critique', 'dissent', 'synthesis', 'answer', 'note', 'comment')
+    ),
+    body_blob_sha256 TEXT NOT NULL,
+    body_preview TEXT NOT NULL,
+    reply_to_seq INTEGER,
+    next_floor TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (conversation_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    workflow_kind TEXT NOT NULL CHECK (workflow_kind IN ('run', 'discuss', 'spawn')),
+    workflow_id TEXT NOT NULL,
+    milestone_id TEXT REFERENCES milestones(milestone_id),
+    role TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    harness TEXT,
+    model TEXT,
+    pane_id TEXT,
+    harness_session_ref TEXT,
+    generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'idle', 'retired', 'closed')),
+    retired_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS spawns (
+    spawn_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(run_id),
+    milestone_id TEXT REFERENCES milestones(milestone_id),
+    phase TEXT CHECK (phase IS NULL OR phase IN ('plan', 'build', 'review')),
+    worker_name TEXT NOT NULL,
+    harness TEXT,
+    model TEXT,
+    write_policy TEXT NOT NULL CHECK (write_policy IN ('read_only', 'isolated_output', 'handoff_writer')),
+    wake_mode TEXT NOT NULL CHECK (wake_mode IN ('each', 'all')),
+    max_parallel INTEGER NOT NULL DEFAULT 4 CHECK (max_parallel >= 1),
+    brief_blob_sha256 TEXT NOT NULL,
+    output_path TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    result_blob_sha256 TEXT,
+    result_summary TEXT,
+    error_text TEXT,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_kind TEXT NOT NULL CHECK (workflow_kind IN ('run', 'discuss', 'spawn', 'limitation', 'system')),
+    workflow_id TEXT NOT NULL,
+    milestone_id TEXT,
+    event_type TEXT NOT NULL,
+    target_role TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(event_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    payload_blob_sha256 TEXT NOT NULL,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'started', 'picked_up', 'failed')),
+    attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+    error_text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+    request_id TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_milestones_run_seq ON milestones(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_contracts_milestone_version ON contracts(milestone_id, version);
+CREATE INDEX IF NOT EXISTS idx_rounds_milestone_num ON rounds(milestone_id, round_number);
+CREATE INDEX IF NOT EXISTS idx_findings_milestone_status ON findings(milestone_id, status);
+CREATE INDEX IF NOT EXISTS idx_questions_run_status ON questions(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_limitations_status ON accepted_limitations(status);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_spawns_batch_status ON spawns(batch_id, status);
+CREATE INDEX IF NOT EXISTS idx_sessions_workflow_status ON sessions(workflow_kind, workflow_id, status);
+CREATE INDEX IF NOT EXISTS idx_deliveries_session_status ON deliveries(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_events_workflow_cursor ON events(workflow_kind, workflow_id, event_id);
+"""
+
+
+class DocketStore:
+    """Single-writer SQLite WAL store with fsynced content-addressed blobs."""
+
+    def __init__(self, project_root: Path | str) -> None:
+        self.project_root = Path(project_root).resolve()
+        self.data_root = self.project_root / ".docket" / "v2"
+        self.db_path = self.data_root / "state.db"
+        self.blobs_dir = self.data_root / "blobs"
+        self.git_objects_dir = self.data_root / "git-objects"
+
+    def _ensure_dirs(self) -> None:
+        docket_parent = self.project_root / ".docket"
+        docket_parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.data_root)
+        ensure_private_dir(self.blobs_dir)
+        ensure_private_dir(self.git_objects_dir)
+
+    def _connect(self, *, set_wal: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if set_wal:
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = FULL")
+        return conn
+
+    def _require_db(self) -> None:
+        if not self.db_path.exists():
+            raise StorageError(
+                "NOT_INITIALIZED",
+                f"Docket V2 store not initialized at {self.db_path}; run `docket init` first.",
+                details={"db_path": str(self.db_path)},
+            )
+
+    def init_db(self) -> dict[str, Any]:
+        """Initialize private directories, SQLite WAL schema, and metadata."""
+        self._ensure_dirs()
+        conn = self._connect(set_wal=True)
+        try:
+            conn.executescript(SCHEMA_SQL)
+            self._begin_with_retry(conn, "BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                expected = str(SCHEMA_VERSION)
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+                        (expected,),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('created_at', ?)",
+                        (utc_now(),),
+                    )
+                elif row["value"] != expected:
+                    raise StorageError(
+                        "SCHEMA_VERSION_MISMATCH",
+                        f"Unsupported schema_version {row['value']!r}; expected {expected!r}.",
+                        details={"found": row["value"], "expected": expected},
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+        os.chmod(self.db_path, 0o600)
+        return self.db_info()
+
+    def _begin_with_retry(self, conn: sqlite3.Connection, statement: str) -> None:
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                conn.execute(statement)
+                return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                    time.sleep(random.uniform(0.004, 0.02))
+                    continue
+                raise
+
+    @contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Execute a serialized SQLite write transaction using BEGIN IMMEDIATE."""
+        self._require_db()
+        conn = self._connect()
+        try:
+            self._begin_with_retry(conn, "BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read_tx(self) -> Iterator[sqlite3.Connection]:
+        """Execute a point-in-time consistent WAL read snapshot."""
+        self._require_db()
+        conn = self._connect()
+        try:
+            self._begin_with_retry(conn, "BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    def _blob_path(self, digest: str) -> Path:
+        if not _HEX64_RE.fullmatch(digest):
+            raise StorageError(
+                "INVALID_BLOB_DIGEST",
+                f"Invalid SHA-256 blob digest: {digest!r}.",
+                details={"digest": digest},
+            )
+        return self.blobs_dir / digest[:2] / digest
+
+    def put_blob(self, data: bytes | str) -> str:
+        """Write content-addressed data outside any SQLite transaction and return its SHA-256."""
+        self._ensure_dirs()
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        digest = sha256_bytes(raw)
+        path = self._blob_path(digest)
+        if path.exists():
+            try:
+                existing = path.read_bytes()
+            except OSError as exc:
+                raise StorageError(
+                    "BLOB_READ_FAILED",
+                    f"Failed reading existing blob {digest}: {exc}",
+                    details={"digest": digest, "path": str(path)},
+                ) from exc
+            if sha256_bytes(existing) != digest:
+                raise StorageError(
+                    "BLOB_CORRUPT",
+                    f"Existing blob {digest} failed integrity verification.",
+                    details={"digest": digest, "path": str(path)},
+                )
+            return digest
+        atomic_write_bytes(path, raw, mode=0o600)
+        return digest
+
+    def get_blob(self, digest: str) -> bytes:
+        """Read and verify a content-addressed blob by SHA-256 digest."""
+        path = self._blob_path(digest)
+        if not path.exists():
+            raise StorageError(
+                "BLOB_MISSING",
+                f"Blob {digest} is missing on disk.",
+                details={"digest": digest, "path": str(path)},
+            )
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise StorageError(
+                "BLOB_READ_FAILED",
+                f"Failed reading blob {digest}: {exc}",
+                details={"digest": digest, "path": str(path)},
+            ) from exc
+        actual = sha256_bytes(raw)
+        if actual != digest:
+            raise StorageError(
+                "BLOB_CORRUPT",
+                f"Blob {digest} failed SHA-256 verification (got {actual}).",
+                details={"digest": digest, "actual": actual, "path": str(path)},
+            )
+        return raw
+
+    def get_blob_text(self, digest: str) -> str:
+        """Read and UTF-8 decode a content-addressed blob."""
+        try:
+            return self.get_blob(digest).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise StorageError(
+                "BLOB_DECODE_FAILED",
+                f"Blob {digest} is not valid UTF-8: {exc}",
+                details={"digest": digest},
+            ) from exc
+
+    def run_idempotent(
+        self,
+        request_id: str | None,
+        command: str,
+        caller: str,
+        payload: dict[str, Any],
+        fn: Callable[[sqlite3.Connection], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run a mutating command inside write_tx with caller request_id idempotency."""
+        req_id = (request_id or "").strip() or new_id("req")
+        payload_sha = sha256_json(payload)
+
+        with self.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT command, caller, payload_sha256, response_json FROM operations WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["command"] == command
+                    and existing["caller"] == caller
+                    and existing["payload_sha256"] == payload_sha
+                ):
+                    return json.loads(existing["response_json"])
+                raise IdempotencyError(
+                    "IDEMPOTENCY_CONFLICT",
+                    f"request_id {req_id!r} already used for a different command, caller, or payload.",
+                    details={
+                        "request_id": req_id,
+                        "recorded_command": existing["command"],
+                        "recorded_caller": existing["caller"],
+                        "command": command,
+                        "caller": caller,
+                    },
+                )
+
+            result = dict(fn(conn))
+            result["request_id"] = req_id
+            conn.execute(
+                """
+                INSERT INTO operations (request_id, command, caller, payload_sha256, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (req_id, command, caller, payload_sha, canonical_json(result), utc_now()),
+            )
+            return result
+
+    def emit_event(
+        self,
+        conn: sqlite3.Connection,
+        workflow_kind: str,
+        workflow_id: str,
+        event_type: str,
+        *,
+        milestone_id: str | None = None,
+        target_role: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        """Append an outbox event within the active transaction and return event_id."""
+        cursor = conn.execute(
+            """
+            INSERT INTO events (
+                workflow_kind, workflow_id, milestone_id, event_type, target_role, payload_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                workflow_kind,
+                workflow_id,
+                milestone_id,
+                event_type,
+                target_role,
+                canonical_json(payload or {}),
+                utc_now(),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    def read_events(
+        self,
+        *,
+        after_event_id: int = 0,
+        workflow_kind: str | None = None,
+        workflow_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read outbox events after after_event_id in ascending order."""
+        clauses = ["event_id > ?"]
+        params: list[Any] = [int(after_event_id)]
+        if workflow_kind is not None:
+            clauses.append("workflow_kind = ?")
+            params.append(workflow_kind)
+        if workflow_id is not None:
+            clauses.append("workflow_id = ?")
+            params.append(workflow_id)
+        params.append(max(1, int(limit)))
+        sql = (
+            "SELECT event_id, workflow_kind, workflow_id, milestone_id, event_type, "
+            "target_role, payload_json, created_at FROM events "
+            f"WHERE {' AND '.join(clauses)} ORDER BY event_id ASC LIMIT ?"
+        )
+        with self.read_tx() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "event_id": int(row["event_id"]),
+                "workflow_kind": row["workflow_kind"],
+                "workflow_id": row["workflow_id"],
+                "milestone_id": row["milestone_id"],
+                "event_type": row["event_type"],
+                "target_role": row["target_role"],
+                "payload": json.loads(row["payload_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def db_info(self) -> dict[str, Any]:
+        """Inspect store configuration, PRAGMA state, tables, and cursor."""
+        with self.read_tx() as conn:
+            meta_rows = conn.execute("SELECT key, value FROM schema_meta").fetchall()
+            meta = {row["key"]: row["value"] for row in meta_rows}
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+            synchronous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+            table_rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            tables = [row["name"] for row in table_rows]
+            counts: dict[str, int] = {}
+            for name in tables:
+                counts[name] = int(conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
+            cursor_row = conn.execute("SELECT COALESCE(MAX(event_id), 0) AS cur FROM events").fetchone()
+            cursor = int(cursor_row["cur"]) if cursor_row is not None else 0
+
+        return {
+            "project_root": str(self.project_root),
+            "db_path": str(self.db_path),
+            "blobs_dir": str(self.blobs_dir),
+            "schema_version": int(meta.get("schema_version", 0)),
+            "journal_mode": str(journal_mode),
+            "foreign_keys": foreign_keys,
+            "synchronous": synchronous,
+            "tables": tables,
+            "counts": counts,
+            "cursor": cursor,
+        }
