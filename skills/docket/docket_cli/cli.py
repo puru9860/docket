@@ -1,4 +1,4 @@
-"""Thin CLI entry point for Docket V2 (Phase 0 commands)."""
+"""Thin CLI entry point for Docket V2."""
 
 from __future__ import annotations
 
@@ -9,14 +9,46 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
+from .collab import CollabEngine
 from .common import SCHEMA_VERSION, VERSION
-from .errors import DocketError
+from .engine import DocketEngine
+from .errors import DocketError, ValidationError
 from .storage import DocketStore
 
 
-def _print_output(data: dict[str, Any], *, as_json: bool) -> None:
+def _load_json_input(raw: str | None, *, default: Any = None) -> Any:
+    if raw is None:
+        return default
+    text = raw.strip()
+    if text.startswith("@"):
+        path = Path(text[1:])
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValidationError("INVALID_INPUT_FILE", f"Failed reading {path}: {exc}") from exc
+    elif (text.startswith("/") or text.endswith(".json")) and Path(text).is_file():
+        text = Path(text).read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValidationError("INVALID_JSON", f"Invalid JSON input: {exc}") from exc
+
+
+def _read_text_or_file(text: str | None, file_path: str | None) -> str | None:
+    if file_path is not None:
+        try:
+            return Path(file_path).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValidationError("INVALID_INPUT_FILE", f"Failed reading {file_path}: {exc}") from exc
+    return text
+
+
+def _print_output(data: Any, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
+        return
+    if isinstance(data, list):
+        print(json.dumps(data, indent=2, ensure_ascii=False))
         return
     for key, value in data.items():
         if isinstance(value, (dict, list)):
@@ -39,6 +71,21 @@ def make_common_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit machine-readable JSON output",
     )
+    common.add_argument(
+        "--caller",
+        default=argparse.SUPPRESS,
+        help="Acting caller role (default: DOCKET_CALLER or 'planner')",
+    )
+    common.add_argument(
+        "--request-id",
+        default=argparse.SUPPRESS,
+        help="Caller idempotency request_id",
+    )
+    common.add_argument(
+        "--user-instruction",
+        default=argparse.SUPPRESS,
+        help="Recorded human instruction for protected commands under planner-proxy",
+    )
     return common
 
 
@@ -55,34 +102,592 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init", parents=[common], help="Initialize .docket/v2 SQLite WAL store")
     sub.add_parser("db-info", parents=[common], help="Inspect .docket/v2 store metadata")
 
+    p_status = sub.add_parser("status", parents=[common], help="Show workflow snapshot")
+    p_status.add_argument("--run-id", help="Optional run_id filter")
+
+    p_events = sub.add_parser("events", parents=[common], help="Read outbox events")
+    p_events.add_argument("--after", type=int, default=0, help="Return events after this event_id")
+    p_events.add_argument("--workflow-kind", help="Filter by workflow_kind")
+    p_events.add_argument("--workflow-id", help="Filter by workflow_id")
+    p_events.add_argument("--limit", type=int, default=100)
+
+    # run
+    p_run = sub.add_parser("run", parents=[common], help="Manage coding runs")
+    run_sub = p_run.add_subparsers(dest="subcmd", required=True)
+    p_rc = run_sub.add_parser("create", parents=[common])
+    p_rc.add_argument("--title", required=True)
+    p_rc.add_argument("--goal", required=True)
+    p_rc.add_argument("--role-mode", default="2-role", choices=["2-role", "3-role"])
+    p_rc.add_argument(
+        "--authority-mode",
+        default="planner-proxy",
+        choices=["planner-proxy", "direct-ui", "os-isolated"],
+    )
+    p_rc.add_argument("--repo-root")
+    p_rc.add_argument("--planner-harness")
+    p_rc.add_argument("--planner-model")
+    p_rc.add_argument("--reviewer-harness")
+    p_rc.add_argument("--reviewer-model")
+
+    p_rf = run_sub.add_parser("finish", parents=[common])
+    p_rf.add_argument("--run-id", required=True)
+
+    p_rx = run_sub.add_parser("cancel", parents=[common])
+    p_rx.add_argument("--run-id", required=True)
+    p_rx.add_argument("--reason", default="")
+
+    # milestone
+    p_ms = sub.add_parser("milestone", parents=[common], help="Manage milestones")
+    ms_sub = p_ms.add_subparsers(dest="subcmd", required=True)
+    p_ma = ms_sub.add_parser("add", parents=[common])
+    p_ma.add_argument("--run-id", required=True)
+    p_ma.add_argument("--code", required=True)
+    p_ma.add_argument("--title", required=True)
+    p_ma.add_argument("--depends-on", action="append", default=[])
+    p_ma.add_argument("--builder-harness")
+    p_ma.add_argument("--builder-model")
+    p_ma.add_argument("--reviewer-harness")
+    p_ma.add_argument("--reviewer-model")
+    p_ma.add_argument("--max-correction-rounds", type=int, default=2)
+
+    p_mr = ms_sub.add_parser("reassign", parents=[common])
+    p_mr.add_argument("--run-id", required=True)
+    p_mr.add_argument("--milestone", required=True)
+    p_mr.add_argument("--builder-harness")
+    p_mr.add_argument("--builder-model")
+    p_mr.add_argument("--reviewer-harness")
+    p_mr.add_argument("--reviewer-model")
+    p_mr.add_argument("--expected-revision", type=int)
+
+    p_mh = ms_sub.add_parser("handoff", parents=[common])
+    p_mh.add_argument("--run-id", required=True)
+    p_mh.add_argument("--milestone", required=True)
+    p_mh.add_argument("--role", required=True, choices=["builder", "reviewer"])
+    p_mh.add_argument("--harness", required=True)
+    p_mh.add_argument("--model", required=True)
+    p_mh.add_argument("--reason", required=True)
+    p_mh.add_argument("--expected-revision", type=int)
+
+    # plan
+    p_plan = sub.add_parser("plan", parents=[common], help="Draft, critique, freeze, or amend contracts")
+    plan_sub = p_plan.add_subparsers(dest="subcmd", required=True)
+
+    p_pd = plan_sub.add_parser("draft", parents=[common])
+    p_pd.add_argument("--run-id", required=True)
+    p_pd.add_argument("--milestone", required=True)
+    p_pd.add_argument("--spec-json")
+    p_pd.add_argument("--summary")
+    p_pd.add_argument("--criteria-json")
+    p_pd.add_argument("--boundary-json")
+    p_pd.add_argument("--checklist-json")
+    p_pd.add_argument("--verify-json")
+    p_pd.add_argument("--questions-json")
+    p_pd.add_argument("--expected-revision", type=int)
+
+    p_pc = plan_sub.add_parser("critique", parents=[common])
+    p_pc.add_argument("--run-id", required=True)
+    p_pc.add_argument("--milestone", required=True)
+    p_pc.add_argument("--notes", required=True)
+    p_pc.add_argument("--questions-json")
+    p_pc.add_argument("--expected-revision", type=int)
+
+    p_po = plan_sub.add_parser("override-critique", parents=[common])
+    p_po.add_argument("--run-id", required=True)
+    p_po.add_argument("--milestone", required=True)
+    p_po.add_argument("--mode", required=True, choices=["skip", "force"])
+    p_po.add_argument("--expected-revision", type=int)
+
+    p_pf = plan_sub.add_parser("freeze", parents=[common])
+    p_pf.add_argument("--run-id", required=True)
+    p_pf.add_argument("--milestone", required=True)
+    p_pf.add_argument("--answers-json")
+    p_pf.add_argument("--expected-revision", type=int)
+
+    p_pa = plan_sub.add_parser("amend", parents=[common])
+    p_pa.add_argument("--run-id", required=True)
+    p_pa.add_argument("--milestone", required=True)
+    p_pa.add_argument("--reason", required=True)
+    p_pa.add_argument("--spec-json")
+    p_pa.add_argument("--summary")
+    p_pa.add_argument("--criteria-json")
+    p_pa.add_argument("--boundary-json")
+    p_pa.add_argument("--checklist-json")
+    p_pa.add_argument("--verify-json")
+    p_pa.add_argument("--expected-revision", type=int)
+
+    # submit / decide / dispute / answer
+    p_sub = sub.add_parser("submit", parents=[common], help="Submit a milestone round")
+    p_sub.add_argument("--run-id", required=True)
+    p_sub.add_argument("--milestone", required=True)
+    p_sub.add_argument("--summary", required=True)
+    p_sub.add_argument("--blocked", action="store_true")
+    p_sub.add_argument("--candidate-tree")
+    p_sub.add_argument("--diff")
+    p_sub.add_argument("--diff-file")
+    p_sub.add_argument("--changed-path", action="append", default=[])
+    p_sub.add_argument(
+        "--verify-status",
+        default="not_run",
+        choices=["not_run", "passed", "failed", "skipped"],
+    )
+    p_sub.add_argument("--verify-log")
+    p_sub.add_argument("--verify-log-file")
+    p_sub.add_argument("--fix-gate-json")
+    p_sub.add_argument("--expected-revision", type=int)
+
+    p_dec = sub.add_parser("decide", parents=[common], help="Record a review verdict")
+    p_dec.add_argument("--run-id", required=True)
+    p_dec.add_argument("--milestone", required=True)
+    p_dec.add_argument(
+        "--verdict",
+        required=True,
+        choices=["approve", "changes_requested", "holding_for_user"],
+    )
+    p_dec.add_argument("--summary", required=True)
+    p_dec.add_argument("--probe-note")
+    p_dec.add_argument("--findings-json")
+    p_dec.add_argument("--evidence-sha256")
+    p_dec.add_argument("--expected-revision", type=int)
+
+    p_disp = sub.add_parser("dispute", parents=[common], help="Dispute a finding via limitation")
+    p_disp.add_argument("--run-id", required=True)
+    p_disp.add_argument("--milestone", required=True)
+    p_disp.add_argument("--finding", required=True)
+    p_disp.add_argument("--limitation", required=True)
+    p_disp.add_argument("--note", default="")
+    p_disp.add_argument("--expected-revision", type=int)
+
+    p_ans = sub.add_parser("answer", parents=[common], help="Answer an open human question")
+    p_ans.add_argument("--run-id", required=True)
+    p_ans.add_argument("--question", required=True)
+    p_ans.add_argument("--choice", required=True)
+    p_ans.add_argument("--note", default="")
+
+    # limitation
+    p_lim = sub.add_parser("limitation", parents=[common], help="Manage Accepted Limitations")
+    lim_sub = p_lim.add_subparsers(dest="subcmd", required=True)
+    p_la = lim_sub.add_parser("add", parents=[common])
+    p_la.add_argument("--statement", required=True)
+    p_la.add_argument("--path", action="append", required=True, dest="paths")
+    p_la.add_argument("--rationale", required=True)
+    p_la.add_argument("--failure-signature", default="")
+    p_la.add_argument(
+        "--authority-mode",
+        default="planner-proxy",
+        choices=["planner-proxy", "direct-ui", "os-isolated"],
+    )
+
+    p_ll = lim_sub.add_parser("list", parents=[common])
+    p_ll.add_argument("--include-retired", action="store_true")
+
+    p_lr = lim_sub.add_parser("retire", parents=[common])
+    p_lr.add_argument("--limitation", required=True)
+    p_lr.add_argument("--reason", required=True)
+    p_lr.add_argument(
+        "--authority-mode",
+        default="planner-proxy",
+        choices=["planner-proxy", "direct-ui", "os-isolated"],
+    )
+
+    # discuss
+    p_disc = sub.add_parser("discuss", parents=[common], help="Peer discussions")
+    disc_sub = p_disc.add_subparsers(dest="subcmd", required=True)
+    p_dc = disc_sub.add_parser("create", parents=[common])
+    p_dc.add_argument("--topic", required=True)
+    p_dc.add_argument("--mode", required=True, choices=["pair", "group"])
+    p_dc.add_argument("--participants-json", required=True)
+    p_dc.add_argument("--brief", default="")
+    p_dc.add_argument("--brief-file")
+    p_dc.add_argument("--max-rounds", type=int, default=4)
+    p_dc.add_argument("--run-id")
+    p_dc.add_argument("--milestone")
+    p_dc.add_argument("--phase", choices=["plan", "build", "review"])
+
+    p_dp = disc_sub.add_parser("post", parents=[common])
+    p_dp.add_argument("--conversation", required=True)
+    p_dp.add_argument("--sender", required=True)
+    p_dp.add_argument("--kind", required=True)
+    p_dp.add_argument("--body")
+    p_dp.add_argument("--body-file")
+    p_dp.add_argument("--next-floor")
+    p_dp.add_argument("--reply-to", type=int)
+    p_dp.add_argument("--expected-revision", type=int)
+
+    p_dx = disc_sub.add_parser("conclude", parents=[common])
+    p_dx.add_argument("--conversation", required=True)
+    p_dx.add_argument("--summary", required=True)
+    p_dx.add_argument("--dissent-json")
+    p_dx.add_argument("--cancel", action="store_true")
+    p_dx.add_argument("--expected-revision", type=int)
+
+    p_ds = disc_sub.add_parser("show", parents=[common])
+    p_ds.add_argument("--conversation", required=True)
+
+    # spawn
+    p_sp = sub.add_parser("spawn", parents=[common], help="Parallel context-isolated subagents")
+    sp_sub = p_sp.add_subparsers(dest="subcmd", required=True)
+    p_sc = sp_sub.add_parser("create", parents=[common])
+    p_sc.add_argument("--workers-json", required=True)
+    p_sc.add_argument("--wake", default="all", choices=["each", "all"])
+    p_sc.add_argument("--max-parallel", type=int, default=4)
+    p_sc.add_argument("--run-id")
+    p_sc.add_argument("--milestone")
+    p_sc.add_argument("--phase", choices=["plan", "build", "review"])
+
+    p_sd = sp_sub.add_parser("complete", parents=[common])
+    p_sd.add_argument("--spawn", required=True)
+    p_sd.add_argument("--summary", required=True)
+    p_sd.add_argument("--result", default="")
+    p_sd.add_argument("--result-file")
+
+    p_sf = sp_sub.add_parser("fail", parents=[common])
+    p_sf.add_argument("--spawn", required=True)
+    p_sf.add_argument("--error", required=True)
+
+    p_ss = sp_sub.add_parser("show", parents=[common])
+    p_ss.add_argument("--batch", required=True)
+
     return parser
+
+
+def _extract_contract_spec(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "spec_json", None):
+        spec = _load_json_input(args.spec_json)
+        if not isinstance(spec, dict):
+            raise ValidationError("INVALID_SPEC", "--spec-json must decode to an object.")
+        return spec
+    return {
+        "summary": args.summary,
+        "criteria": _load_json_input(args.criteria_json, default=[]),
+        "boundary_rows": _load_json_input(args.boundary_json, default=[]),
+        "checklist": _load_json_input(args.checklist_json, default=[]),
+        "verify_cmds": _load_json_input(args.verify_json, default=[]),
+        "questions": _load_json_input(getattr(args, "questions_json", None), default=[]),
+    }
+
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
+    if args.cmd == "version":
+        return {"version": VERSION, "schema_version": SCHEMA_VERSION}
+
+    project_arg = getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))
+    caller = getattr(args, "caller", os.environ.get("DOCKET_CALLER", "planner"))
+    request_id = getattr(args, "request_id", None)
+    user_instruction = getattr(args, "user_instruction", None)
+
+    store = DocketStore(Path(project_arg).resolve())
+    if args.cmd == "init":
+        return store.init_db()
+    if args.cmd == "db-info":
+        return store.db_info()
+
+    engine = DocketEngine(store)
+    collab = CollabEngine(store)
+
+    if args.cmd == "status":
+        return engine.get_snapshot(run_id=args.run_id)
+    if args.cmd == "events":
+        return {
+            "events": engine.get_events(
+                after_event_id=args.after,
+                workflow_kind=args.workflow_kind,
+                workflow_id=args.workflow_id,
+                limit=args.limit,
+            )
+        }
+
+    if args.cmd == "run":
+        if args.subcmd == "create":
+            return engine.create_run(
+                caller,
+                title=args.title,
+                goal=args.goal,
+                role_mode=args.role_mode,
+                authority_mode=args.authority_mode,
+                repo_root=args.repo_root,
+                planner_harness=args.planner_harness,
+                planner_model=args.planner_model,
+                reviewer_harness=args.reviewer_harness,
+                reviewer_model=args.reviewer_model,
+                request_id=request_id,
+            )
+        if args.subcmd == "finish":
+            return engine.finish_run(caller, args.run_id, request_id=request_id)
+        if args.subcmd == "cancel":
+            return engine.cancel_run(
+                caller,
+                args.run_id,
+                reason=args.reason,
+                user_instruction=user_instruction,
+                request_id=request_id,
+            )
+
+    if args.cmd == "milestone":
+        if args.subcmd == "add":
+            return engine.add_milestone(
+                caller,
+                args.run_id,
+                code=args.code,
+                title=args.title,
+                depends_on=args.depends_on,
+                builder_harness=args.builder_harness,
+                builder_model=args.builder_model,
+                reviewer_harness=args.reviewer_harness,
+                reviewer_model=args.reviewer_model,
+                max_correction_rounds=args.max_correction_rounds,
+                request_id=request_id,
+            )
+        if args.subcmd == "reassign":
+            return engine.reassign_milestone(
+                caller,
+                args.run_id,
+                args.milestone,
+                builder_harness=args.builder_harness,
+                builder_model=args.builder_model,
+                reviewer_harness=args.reviewer_harness,
+                reviewer_model=args.reviewer_model,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "handoff":
+            return engine.handoff_milestone(
+                caller,
+                args.run_id,
+                args.milestone,
+                role=args.role,
+                harness=args.harness,
+                model=args.model,
+                reason=args.reason,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+
+    if args.cmd == "plan":
+        if args.subcmd == "draft":
+            spec = _extract_contract_spec(args)
+            return engine.draft_contract(
+                caller,
+                args.run_id,
+                args.milestone,
+                summary=spec.get("summary") or "",
+                criteria=spec.get("criteria") or [],
+                boundary_rows=spec.get("boundary_rows") or [],
+                checklist=spec.get("checklist"),
+                verify_cmds=spec.get("verify_cmds"),
+                questions=spec.get("questions"),
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "critique":
+            return engine.record_critique(
+                caller,
+                args.run_id,
+                args.milestone,
+                notes=args.notes,
+                questions=_load_json_input(args.questions_json, default=[]),
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "override-critique":
+            return engine.override_critique(
+                caller,
+                args.run_id,
+                args.milestone,
+                mode=args.mode,
+                user_instruction=user_instruction,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "freeze":
+            return engine.freeze_contract(
+                caller,
+                args.run_id,
+                args.milestone,
+                user_instruction=user_instruction,
+                answers=_load_json_input(args.answers_json, default={}),
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "amend":
+            spec = _extract_contract_spec(args)
+            return engine.amend_contract(
+                caller,
+                args.run_id,
+                args.milestone,
+                summary=spec.get("summary") or "",
+                criteria=spec.get("criteria") or [],
+                boundary_rows=spec.get("boundary_rows") or [],
+                reason=args.reason,
+                checklist=spec.get("checklist"),
+                verify_cmds=spec.get("verify_cmds"),
+                user_instruction=user_instruction,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+
+    if args.cmd == "submit":
+        return engine.submit_round(
+            caller,
+            args.run_id,
+            args.milestone,
+            summary=args.summary,
+            blocked=args.blocked,
+            candidate_tree=args.candidate_tree,
+            diff_text=_read_text_or_file(args.diff, args.diff_file),
+            changed_paths=args.changed_path,
+            verify_status=args.verify_status,
+            verify_log_text=_read_text_or_file(args.verify_log, args.verify_log_file),
+            fix_gate=_load_json_input(args.fix_gate_json, default=None),
+            expected_revision=args.expected_revision,
+            request_id=request_id,
+        )
+
+    if args.cmd == "decide":
+        return engine.decide_round(
+            caller,
+            args.run_id,
+            args.milestone,
+            verdict=args.verdict,
+            summary=args.summary,
+            probe_note=args.probe_note,
+            findings=_load_json_input(args.findings_json, default=[]),
+            evidence_sha256=args.evidence_sha256,
+            expected_revision=args.expected_revision,
+            request_id=request_id,
+        )
+
+    if args.cmd == "dispute":
+        return engine.dispute_finding(
+            caller,
+            args.run_id,
+            args.milestone,
+            args.finding,
+            limitation_id=args.limitation,
+            note=args.note,
+            expected_revision=args.expected_revision,
+            request_id=request_id,
+        )
+
+    if args.cmd == "answer":
+        return engine.answer_question(
+            caller,
+            args.run_id,
+            args.question,
+            choice=args.choice,
+            note=args.note,
+            user_instruction=user_instruction,
+            request_id=request_id,
+        )
+
+    if args.cmd == "limitation":
+        if args.subcmd == "add":
+            return engine.add_limitation(
+                caller,
+                statement=args.statement,
+                paths=args.paths,
+                rationale=args.rationale,
+                failure_signature=args.failure_signature,
+                user_instruction=user_instruction,
+                authority_mode=args.authority_mode,
+                request_id=request_id,
+            )
+        if args.subcmd == "list":
+            return {"limitations": engine.list_limitations(include_retired=args.include_retired)}
+        if args.subcmd == "retire":
+            return engine.retire_limitation(
+                caller,
+                args.limitation,
+                reason=args.reason,
+                user_instruction=user_instruction,
+                authority_mode=args.authority_mode,
+                request_id=request_id,
+            )
+
+    if args.cmd == "discuss":
+        if args.subcmd == "create":
+            brief = _read_text_or_file(args.brief, args.brief_file) or ""
+            return collab.create_discussion(
+                caller,
+                topic=args.topic,
+                mode=args.mode,
+                participants=_load_json_input(args.participants_json),
+                brief=brief,
+                max_rounds=args.max_rounds,
+                run_id=args.run_id,
+                milestone_ref=args.milestone,
+                phase=args.phase,
+                request_id=request_id,
+            )
+        if args.subcmd == "post":
+            body = _read_text_or_file(args.body, args.body_file) or ""
+            return collab.post_message(
+                caller,
+                args.conversation,
+                sender=args.sender,
+                kind=args.kind,
+                body=body,
+                next_floor=args.next_floor,
+                reply_to_seq=args.reply_to,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "conclude":
+            return collab.conclude_discussion(
+                caller,
+                args.conversation,
+                summary=args.summary,
+                dissent=_load_json_input(args.dissent_json, default=None),
+                cancel=args.cancel,
+                expected_revision=args.expected_revision,
+                request_id=request_id,
+            )
+        if args.subcmd == "show":
+            return collab.get_discussion(args.conversation)
+
+    if args.cmd == "spawn":
+        if args.subcmd == "create":
+            return collab.create_spawn_batch(
+                caller,
+                workers=_load_json_input(args.workers_json),
+                wake_mode=args.wake,
+                max_parallel=args.max_parallel,
+                run_id=args.run_id,
+                milestone_ref=args.milestone,
+                phase=args.phase,
+                request_id=request_id,
+            )
+        if args.subcmd == "complete":
+            res_text = _read_text_or_file(args.result, args.result_file) or ""
+            return collab.complete_spawn(
+                caller,
+                args.spawn,
+                summary=args.summary,
+                result_text=res_text,
+                request_id=request_id,
+            )
+        if args.subcmd == "fail":
+            return collab.fail_spawn(
+                caller,
+                args.spawn,
+                error_text=args.error,
+                request_id=request_id,
+            )
+        if args.subcmd == "show":
+            return collab.get_spawn_batch(args.batch)
+
+    parser.error(f"Unknown command: {args.cmd}")
+    raise AssertionError("unreachable")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    project_arg = getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))
     as_json = bool(getattr(args, "as_json", False))
-    project_root = Path(project_arg).resolve()
 
     try:
-        if args.cmd == "version":
-            payload = {"version": VERSION, "schema_version": SCHEMA_VERSION}
-            _print_output(payload, as_json=as_json)
-            return 0
-
-        store = DocketStore(project_root)
-        if args.cmd == "init":
-            payload = store.init_db()
-            _print_output(payload, as_json=as_json)
-            return 0
-        if args.cmd == "db-info":
-            payload = store.db_info()
-            _print_output(payload, as_json=as_json)
-            return 0
-
-        parser.error(f"Unknown command: {args.cmd}")
-        return 2
+        payload = _dispatch(args, parser)
+        _print_output(payload, as_json=as_json)
+        return 0
     except DocketError as exc:
         if as_json:
             print(json.dumps(exc.to_dict(), indent=2, ensure_ascii=False), file=sys.stderr)
