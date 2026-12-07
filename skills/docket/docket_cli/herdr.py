@@ -123,6 +123,9 @@ class HerdrClient:
     def close_pane(self, pane_id: str) -> dict[str, Any]:
         return self._call("pane", "close", pane_id)
 
+    def run_in_pane(self, pane_id: str, command: list[str]) -> dict[str, Any]:
+        return self._call("pane", "run", pane_id, *command)
+
 
 def _strip_model_flags(args: list[str]) -> list[str]:
     cleaned: list[str] = []

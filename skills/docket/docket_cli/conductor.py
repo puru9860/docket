@@ -638,21 +638,46 @@ class Conductor:
                     """,
                     (wid,),
                 ).fetchall()
-                if len(run_rows) != 1:
-                    return []
-                target_run_id = str(run_rows[0]["run_id"])
                 pane_filter_plain = "" if include_unlaunched else "AND pane_id IS NOT NULL AND pane_id != ''"
+                if len(run_rows) == 1:
+                    target_run_id = str(run_rows[0]["run_id"])
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM sessions
+                        WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                          AND status IN ('pending', 'active', 'idle')
+                          {pane_filter_plain}
+                        ORDER BY created_at DESC LIMIT 1
+                        """,
+                        (target_run_id,),
+                    ).fetchall()
+                    return [r for r in rows if self._event_is_actionable(conn, ev, r)]
+                if len(run_rows) > 1:
+                    return []
+                creator_sid = str(payload_obj.get("creator_session_id") or "").strip()
+                if not creator_sid:
+                    c_rows = conn.execute(
+                        """
+                        SELECT DISTINCT creator_session_id FROM spawns
+                        WHERE batch_id = ? AND creator_session_id IS NOT NULL AND creator_session_id != ''
+                        """,
+                        (wid,),
+                    ).fetchall()
+                    if len(c_rows) == 1:
+                        creator_sid = str(c_rows[0]["creator_session_id"])
+                if not creator_sid:
+                    return []
                 rows = conn.execute(
                     f"""
                     SELECT * FROM sessions
-                    WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                    WHERE session_id = ?
                       AND status IN ('pending', 'active', 'idle')
                       {pane_filter_plain}
-                    ORDER BY created_at DESC LIMIT 1
+                    LIMIT 1
                     """,
-                    (target_run_id,),
+                    (creator_sid,),
                 ).fetchall()
-                return list(rows)
+                return [r for r in rows if self._event_is_actionable(conn, ev, r)]
             extra_clause = ""
             params: list[Any] = [wid]
             if payload_obj.get("spawn_id"):
@@ -674,7 +699,7 @@ class Conductor:
             ).fetchall()
         elif kind == "discuss" and target == "planner" and ev.get("event_type") == "discuss.round_cap":
             conv_row = conn.execute(
-                "SELECT run_id FROM conversations WHERE conversation_id = ?", (wid,)
+                "SELECT run_id, creator_session_id FROM conversations WHERE conversation_id = ?", (wid,)
             ).fetchone()
             pane_filter_plain = "" if include_unlaunched else "AND pane_id IS NOT NULL AND pane_id != ''"
             if conv_row is not None and conv_row["run_id"]:
@@ -688,7 +713,19 @@ class Conductor:
                     """,
                     (str(conv_row["run_id"]),),
                 ).fetchall()
-                return list(rows)
+                return [r for r in rows if self._event_is_actionable(conn, ev, r)]
+            if conv_row is not None and conv_row["creator_session_id"]:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sessions
+                    WHERE session_id = ?
+                      AND status IN ('pending', 'active', 'idle')
+                      {pane_filter_plain}
+                    LIMIT 1
+                    """,
+                    (str(conv_row["creator_session_id"]),),
+                ).fetchall()
+                return [r for r in rows if self._event_is_actionable(conn, ev, r)]
             rows = []
         else:
             pane_filter_plain = (
@@ -697,6 +734,40 @@ class Conductor:
                 else "AND pane_id IS NOT NULL AND pane_id != ''"
             )
             explicit_sid = payload_obj.get("session_id")
+            if kind == "run":
+                r_meta = conn.execute(
+                    "SELECT authority_mode, delegated FROM runs WHERE run_id = ?", (wid,)
+                ).fetchone()
+                is_delegated = r_meta is not None and int(r_meta["delegated"] or 0) == 1
+                ev_type = str(ev.get("event_type") or "")
+                orch_events = {
+                    "contract.drafted",
+                    "contract.critiqued",
+                    "finding.disputed",
+                    "round.holding_for_user",
+                    "round.blocked",
+                    "milestone.escalated",
+                    "round.approved",
+                    "run.ready_to_finish",
+                    "delivery.unconfirmed",
+                    "builder.idle",
+                }
+                is_orch_event = is_delegated and (
+                    ev_type in orch_events
+                    or (ev_type == "question.answered" and payload_obj.get("milestone_status") == "approved")
+                )
+                if is_orch_event:
+                    orch_rows = conn.execute(
+                        f"""
+                        SELECT * FROM sessions
+                        WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'orchestrator'
+                          AND status IN ('pending', 'active', 'idle')
+                          {pane_filter_plain}
+                        ORDER BY generation DESC LIMIT 1
+                        """,
+                        (wid,),
+                    ).fetchall()
+                    return [r for r in orch_rows if self._event_is_actionable(conn, ev, r)]
             if kind == "run" and explicit_sid:
                 rows = conn.execute(
                     f"""
@@ -780,6 +851,28 @@ class Conductor:
 
         try:
             if kind == "spawn":
+                if ev_type in {"spawn.batch_done", "spawn.worker_done"} and str(ses["role"]) in {
+                    "creator",
+                    "planner",
+                    "orchestrator",
+                }:
+                    batch = CollabEngine(self.store).get_spawn_batch(wid)
+                    worker_lines = []
+                    for w in batch.get("workers") or []:
+                        detail = w.get("result_summary") or w.get("error_text") or w.get("status")
+                        worker_lines.append(f"- `{w['spawn_id']}` ({w['worker_name']}): [{w['status']}] {detail}")
+                    header = (
+                        f"# Docket Spawn Batch Complete: {wid}"
+                        if ev_type == "spawn.batch_done"
+                        else f"# Docket Spawn Worker Complete: {wid}"
+                    )
+                    return (
+                        f"{header}\n"
+                        f"Project: `{proj}`\n"
+                        + ("\n".join(worker_lines) + "\n" if worker_lines else "")
+                        + "\nInspect full results and synthesize your report via:\n"
+                        + f"`{docket_cmd} spawn show --batch {shlex.quote(wid)} --json`"
+                    )
                 with self.store.read_tx() as conn:
                     sp = conn.execute(
                         "SELECT * FROM spawns WHERE session_id = ?", (ses["session_id"],)
@@ -808,6 +901,15 @@ class Conductor:
                     f"- [{m['seq']}] {m['sender']} ({m['kind']}): {m['body']}"
                     for m in msgs[-4:]
                 )
+                if ev_type == "discuss.round_cap" and str(ses["role"]) in {"creator", "planner", "orchestrator"}:
+                    return (
+                        f"# Docket Discussion Round Cap Reached: {wid} - {disc['topic']}\n"
+                        f"Project: `{proj}` | Round: {disc['round_number']}/{disc['max_rounds']}\n"
+                        + (f"\nRecent messages:\n{recent}\n" if recent else "")
+                        + "\nInspect or conclude via:\n"
+                        + f"`{docket_cmd} discuss show --conversation {shlex.quote(wid)}`\n"
+                        + f"`{docket_cmd} discuss conclude --conversation {shlex.quote(wid)} --summary \"...\"`"
+                    )
                 return (
                     f"# Docket Discussion: {wid} - {disc['topic']}\n"
                     f"Participant: `{ses['agent_name']}` | Mode: `{disc['mode']}` | Round: {disc['round_number']}/{disc['max_rounds']}\n"
@@ -817,6 +919,114 @@ class Conductor:
                     + f"`{docket_cmd} --caller participant discuss post --conversation {shlex.quote(wid)} "
                     + f"--sender {shlex.quote(str(ses['agent_name']))} --kind proposal --body \"...\"`"
                 )
+
+            if kind == "run" and ev_type == "run.created" and str(ses["role"]) == "planner":
+                with self.store.read_tx() as conn:
+                    run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (wid,)).fetchone()
+                if run_row is not None and int(run_row["delegated"] or 0) == 1:
+                    cli_prefix = f"{docket_cmd} --caller planner"
+                    mode_note = (
+                        "This is a delegated 2-role run: once the orchestrator freezes your drafted contract with the user's approval, "
+                        "you will implement and submit in this same warm pane, and a fresh reviewer will check your evidence."
+                        if run_row["role_mode"] == "2-role"
+                        else "This is a delegated 3-role run: once the orchestrator freezes your drafted contract with the user's approval, "
+                        "Docket will launch a separate builder pane and a fresh reviewer pane."
+                    )
+                    return (
+                        f"# Delegated Docket Run: {wid} ({run_row['role_mode']})\n"
+                        f"Title: {run_row['title']}\n"
+                        f"Project: `{proj}`\n"
+                        + (f"Repo root: `{run_row['repo_root']}`\n" if run_row["repo_root"] else "")
+                        + f"\nGoal:\n{run_row['goal']}\n\n"
+                        f"{mode_note}\n\n"
+                        "Next steps:\n"
+                        f"1. Inspect accepted limitations: `{cli_prefix} limitation list`\n"
+                        "2. Explore the codebase and design one small milestone contract (criteria A1..An with explicit check_cmd, Boundary Failure-Trace Table, and batched human questions).\n"
+                        f"3. Add milestone: `{cli_prefix} milestone add --run-id {shlex.quote(wid)} --code M01 --title \"...\"`\n"
+                        f"4. Draft contract: `{cli_prefix} plan draft --run-id {shlex.quote(wid)} --milestone M01 --spec-json @contract.json`\n"
+                        "5. Stop after drafting. Do NOT freeze contracts or answer human questions yourself - the orchestrator relays approval from the user."
+                    )
+
+            if kind == "run" and str(ses["role"]) == "orchestrator":
+                eng = DocketEngine(self.store)
+                snap = eng.get_snapshot(run_id=wid)
+                run_s = snap["runs"][0]
+                cli_prefix = f"{docket_cmd} --caller orchestrator"
+                ms_id = ev.get("milestone_id")
+                ms_s = next((m for m in run_s["milestones"] if m["milestone_id"] == ms_id), None)
+                ms_code = ms_s["code"] if ms_s is not None else "?"
+                open_qs = [q for q in run_s["questions"] if q["status"] == "open"]
+                q_lines = [
+                    f"- `{q['code']}` ({q['kind']}): {q['prompt']}"
+                    + (f" | options={q['options']}" if q.get("options") else "")
+                    + (f" | default={q['proposed_default']}" if q.get("proposed_default") else "")
+                    for q in open_qs
+                ]
+                if ev_type in {"contract.drafted", "contract.critiqued"} and ms_s is not None:
+                    ctrs = ms_s.get("contracts") or []
+                    ctr = ctrs[-1] if ctrs else {}
+                    crit_lines = [
+                        f"- `{c['criterion_id']}` ({c['kind']}): {c['description']}"
+                        for c in (ctr.get("criteria") or [])
+                    ]
+                    title_hdr = (
+                        f"# Delegated Plan Ready for User Approval: {wid} / {ms_code}"
+                        if ev_type == "contract.drafted"
+                        else f"# Delegated Plan Critiqued (Ready for User Approval): {wid} / {ms_code}"
+                    )
+                    parts = [
+                        title_hdr,
+                        f"Project: `{proj}` | Run: {run_s['title']}",
+                        f"Contract summary: {ctr.get('summary') or ''}",
+                    ]
+                    if crit_lines:
+                        parts.append("Criteria:\n" + "\n".join(crit_lines))
+                    if ctr.get("critique_notes"):
+                        parts.append(f"Critique notes:\n{ctr['critique_notes']}")
+                    if q_lines:
+                        parts.append("Open questions for the user:\n" + "\n".join(q_lines))
+                    parts.append(
+                        "Ask the user in chat for approval (and answers to any open questions), then freeze with their verbatim reply:\n"
+                        f"`{cli_prefix} plan freeze --run-id {shlex.quote(wid)} --milestone {shlex.quote(ms_code)} --user-instruction \"<user reply>\"`\n"
+                        f"Inspect full draft: `{docket_cmd} status --run-id {shlex.quote(wid)} --json`"
+                    )
+                    return "\n\n".join(parts)
+                if ev_type in {"finding.disputed", "round.holding_for_user", "round.blocked", "milestone.escalated"}:
+                    parts = [
+                        f"# User Decision Needed ({ev_type}): {wid} / {ms_code}",
+                        f"Project: `{proj}` | Run: {run_s['title']}",
+                    ]
+                    if ms_s and ms_s.get("hold_reason"):
+                        parts.append(f"Reason: {ms_s['hold_reason']}")
+                    if q_lines:
+                        parts.append("Open questions:\n" + "\n".join(q_lines))
+                    parts.append(
+                        "Ask the user in chat, then answer with their verbatim reply:\n"
+                        f"`{cli_prefix} answer --run-id {shlex.quote(wid)} --question <Q#> --choice <choice> --user-instruction \"<user reply>\"`\n"
+                        f"Inspect status: `{docket_cmd} status --run-id {shlex.quote(wid)}`"
+                    )
+                    return "\n\n".join(parts)
+                if ev_type == "round.approved":
+                    return (
+                        f"# Delegated Milestone Approved: {wid} / {ms_code}\n"
+                        f"Project: `{proj}` | Run: {run_s['title']}\n"
+                        f"Inspect status: `{docket_cmd} status --run-id {shlex.quote(wid)}`"
+                    )
+                if ev_type == "run.ready_to_finish":
+                    with self.store.read_tx() as conn:
+                        run_row = conn.execute("SELECT repo_root FROM runs WHERE run_id = ?", (wid,)).fetchone()
+                    if run_row is not None and run_row["repo_root"]:
+                        return (
+                            f"# Delegated Run Ready to Finish: {wid}\n"
+                            f"Project: `{proj}` | Run: {run_s['title']}\n"
+                            f"All milestones are approved or cancelled.\n"
+                            f"Next: `{cli_prefix} run integrate --run-id {shlex.quote(wid)}`, then `{cli_prefix} run finish --run-id {shlex.quote(wid)}`."
+                        )
+                    return (
+                        f"# Delegated Run Ready to Finish: {wid}\n"
+                        f"Project: `{proj}` | Run: {run_s['title']}\n"
+                        f"All milestones are approved or cancelled. Finish via: `{cli_prefix} run finish --run-id {shlex.quote(wid)}`."
+                    )
 
             if kind == "run" and ev.get("milestone_id"):
                 eng = DocketEngine(self.store)
@@ -987,7 +1197,7 @@ class Conductor:
             retired_rows = conn.execute(
                 """
                 SELECT pane_id, MIN(session_id) AS session_id FROM sessions
-                WHERE role != 'planner'
+                WHERE role NOT IN ('planner', 'orchestrator', 'creator')
                   AND status IN ('retired', 'closed')
                   AND pane_id IS NOT NULL AND pane_id != ''
                   AND pane_id NOT IN (
@@ -997,7 +1207,7 @@ class Conductor:
                   )
                   AND pane_id NOT IN (
                       SELECT pane_id FROM sessions
-                      WHERE role = 'planner'
+                      WHERE role IN ('planner', 'orchestrator', 'creator')
                         AND pane_id IS NOT NULL AND pane_id != ''
                   )
                 GROUP BY pane_id
@@ -1021,7 +1231,7 @@ class Conductor:
             row_r = conn.execute(
                 """
                 SELECT 1 FROM sessions
-                WHERE pane_id = ? AND role != 'planner' AND status IN ('retired', 'closed')
+                WHERE pane_id = ? AND role NOT IN ('planner', 'orchestrator', 'creator') AND status IN ('retired', 'closed')
                 LIMIT 1
                 """,
                 (pid,),
@@ -1031,7 +1241,7 @@ class Conductor:
             row_keep = conn.execute(
                 """
                 SELECT 1 FROM sessions
-                WHERE pane_id = ? AND (status IN ('pending', 'active', 'idle') OR role = 'planner')
+                WHERE pane_id = ? AND (status IN ('pending', 'active', 'idle') OR role IN ('planner', 'orchestrator', 'creator'))
                 LIMIT 1
                 """,
                 (pid,),
@@ -1076,7 +1286,7 @@ class Conductor:
                                         conn.execute(
                                             """
                                             UPDATE sessions SET pane_id = NULL, updated_at = ?
-                                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role NOT IN ('planner', 'orchestrator', 'creator')
                                             """,
                                             (utc_now(), pid),
                                         )
@@ -1210,7 +1420,7 @@ class Conductor:
                         conn.execute(
                             """
                             UPDATE sessions SET pane_id = NULL, updated_at = ?
-                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role != 'planner'
+                            WHERE pane_id = ? AND status IN ('retired', 'closed') AND role NOT IN ('planner', 'orchestrator', 'creator')
                             """,
                             (utc_now(), pid),
                         )
@@ -1219,7 +1429,9 @@ class Conductor:
 
     _WAITING_RUN_EVENTS: frozenset[str] = frozenset(
         {
+            "run.created",
             "contract.drafted",
+            "contract.critiqued",
             "contract.critique_required",
             "contract.critique_overridden",
             "contract.frozen",
@@ -1245,8 +1457,11 @@ class Conductor:
         if kind == "run":
             if ev_type not in self._WAITING_RUN_EVENTS or not t_role:
                 return False
-            r = conn.execute("SELECT status, authority_mode FROM runs WHERE run_id = ?", (wid,)).fetchone()
+            r = conn.execute("SELECT status, authority_mode, delegated FROM runs WHERE run_id = ?", (wid,)).fetchone()
             if r is None or r["status"] != "active":
+                return False
+            is_delegated = int(r["delegated"] or 0) == 1
+            if ev_type == "run.created" and not is_delegated:
                 return False
             if t_role == "human" and r["authority_mode"] != "planner-proxy":
                 return False
@@ -1257,30 +1472,66 @@ class Conductor:
                 ).fetchone()
                 if s_row is not None and s_row["status"] in {"retired", "closed"}:
                     return False
-            eff_role = "planner" if t_role == "human" else str(t_role)
+            orch_events = {
+                "contract.drafted",
+                "contract.critiqued",
+                "finding.disputed",
+                "round.holding_for_user",
+                "round.blocked",
+                "milestone.escalated",
+                "round.approved",
+                "run.ready_to_finish",
+                "delivery.unconfirmed",
+                "builder.idle",
+            }
+            if is_delegated and (
+                ev_type in orch_events
+                or (ev_type == "question.answered" and payload_obj.get("milestone_status") == "approved")
+            ):
+                eff_role = "orchestrator"
+            else:
+                eff_role = "planner" if t_role == "human" else str(t_role)
             syn_ses = {
                 "session_id": str(explicit_sid or ""),
                 "role": eff_role,
-                "milestone_id": None if eff_role == "planner" else ev.get("milestone_id"),
+                "milestone_id": None if eff_role in {"planner", "orchestrator"} else ev.get("milestone_id"),
             }
             return self._event_is_actionable(conn, ev, syn_ses)  # type: ignore[arg-type]
         if kind == "discuss" and ev_type == "discuss.round_cap" and t_role == "planner":
             c_row = conn.execute(
-                "SELECT run_id, status FROM conversations WHERE conversation_id = ?", (wid,)
+                "SELECT run_id, status, creator_session_id FROM conversations WHERE conversation_id = ?", (wid,)
             ).fetchone()
-            if c_row is None or c_row["status"] != "open" or not c_row["run_id"]:
+            if c_row is None or c_row["status"] != "open":
                 return False
-            r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (c_row["run_id"],)).fetchone()
-            return r is not None and r["status"] == "active"
+            if c_row["run_id"]:
+                r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (c_row["run_id"],)).fetchone()
+                return r is not None and r["status"] == "active"
+            if c_row["creator_session_id"]:
+                s = conn.execute(
+                    "SELECT status FROM sessions WHERE session_id = ?", (c_row["creator_session_id"],)
+                ).fetchone()
+                return s is not None and s["status"] in {"pending", "active", "idle"}
+            return False
         if kind == "spawn" and t_role == "planner":
             run_rows = conn.execute(
                 "SELECT DISTINCT run_id FROM spawns WHERE batch_id = ? AND run_id IS NOT NULL AND run_id != ''",
                 (wid,),
             ).fetchall()
-            if len(run_rows) != 1:
+            if len(run_rows) == 1:
+                r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (run_rows[0]["run_id"],)).fetchone()
+                return r is not None and r["status"] == "active"
+            if len(run_rows) > 1:
                 return False
-            r = conn.execute("SELECT status FROM runs WHERE run_id = ?", (run_rows[0]["run_id"],)).fetchone()
-            return r is not None and r["status"] == "active"
+            c_rows = conn.execute(
+                "SELECT DISTINCT creator_session_id FROM spawns WHERE batch_id = ? AND creator_session_id IS NOT NULL AND creator_session_id != ''",
+                (wid,),
+            ).fetchall()
+            if len(c_rows) == 1:
+                s = conn.execute(
+                    "SELECT status FROM sessions WHERE session_id = ?", (c_rows[0]["creator_session_id"],)
+                ).fetchone()
+                return s is not None and s["status"] in {"pending", "active", "idle"}
+            return False
         return False
 
     def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
@@ -1383,8 +1634,11 @@ class Conductor:
                                 continue
                             ses = routed["session"]
                             has_pane = True
-                    needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
-                        str(ses["harness"] or "").strip()
+                    is_user_chat_role = str(ses["role"]) in {"orchestrator", "creator"}
+                    needs_launch = (
+                        (not is_user_chat_role)
+                        and (not has_pane or ses["status"] in {"pending", "idle"})
+                        and bool(str(ses["harness"] or "").strip())
                     )
                     if needs_launch and auto_launch:
                         try:
@@ -1426,6 +1680,26 @@ class Conductor:
                             if already_any is None and self._event_still_waiting_for_recipient(conn, ev):
                                 held_this_event = True
                         continue
+
+                    if is_user_chat_role and has_pane:
+                        chat_pane = str(ses["pane_id"] or "").strip()
+                        chat_hname = _session_herdr_name(ses)
+                        chat_busy = False
+                        for probe in dict.fromkeys(t for t in (chat_pane, chat_hname) if t):
+                            try:
+                                probe_info = self.herdr.get_agent(probe)
+                            except HerdrError:
+                                continue
+                            if probe_info:
+                                probe_pane = _agent_field(probe_info, "pane_id")
+                                if probe_pane and probe_pane != chat_pane:
+                                    continue
+                                if _session_is_busy(probe_info) or _agent_status_str(probe_info) == "blocked":
+                                    chat_busy = True
+                                break
+                        if chat_busy:
+                            held_this_event = True
+                            continue
 
                     payload_text = self._build_event_prompt(ev, ses)
                     dlv = deliver_to_session(
@@ -2047,6 +2321,7 @@ class Conductor:
             "milestone.escalated",
             "round.holding_for_user",
             "round.blocked",
+            "contract.critiqued",
             "contract.critique_passed",
             "contract.critique_issues",
         }
@@ -2070,23 +2345,27 @@ class Conductor:
                     matched = False
                     if kind == "run":
                         r_row = conn.execute(
-                            "SELECT status, role_mode, authority_mode FROM runs WHERE run_id = ?",
+                            "SELECT status, role_mode, authority_mode, delegated FROM runs WHERE run_id = ?",
                             (wid,),
                         ).fetchone()
                         if r_row is None or r_row["status"] != "active":
                             continue
-                        if t_role in {"planner", "human"} and ev_type in run_attn_events:
+                        is_delegated = int(r_row["delegated"] or 0) == 1
+                        if t_role in {"planner", "human"} and (
+                            ev_type in run_attn_events or (is_delegated and ev_type == "contract.drafted")
+                        ):
                             if ev_type in {"contract.critique_passed", "contract.critique_issues"}:
                                 matched = ev_id_i > start_max_event_id
                             else:
                                 syn_ses = {
                                     "session_id": "",
-                                    "role": "planner",
+                                    "role": "orchestrator" if is_delegated else "planner",
                                     "milestone_id": None,
                                 }
                                 matched = self._event_is_actionable(conn, ev, syn_ses)  # type: ignore[arg-type]
                         elif (
-                            t_role == "builder"
+                            not is_delegated
+                            and t_role == "builder"
                             and r_row["role_mode"] == "2-role"
                             and ev_type in builder_2role_events
                             and ev.get("milestone_id")

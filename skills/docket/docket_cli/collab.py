@@ -100,6 +100,10 @@ class CollabEngine:
         run_id: str | None = None,
         milestone_ref: str | None = None,
         phase: str | None = None,
+        creator_pane_id: str | None = None,
+        creator_harness: str | None = None,
+        creator_session_ref: str | None = None,
+        creator_session_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         authorize(caller, "discuss.create")
@@ -133,6 +137,10 @@ class CollabEngine:
         if mode == "group" and not (2 <= len(norm_parts) <= 4):
             raise ValidationError("INVALID_PARTICIPANTS", "Group discussion requires 2 to 4 participants.")
 
+        clean_creator_pane = (creator_pane_id or "").strip() or None
+        clean_creator_harness = (creator_harness or "").strip() or None
+        clean_creator_ref = (creator_session_ref or "").strip() or None
+        clean_creator_sid = (creator_session_id or "").strip() or None
         brief_sha = self.store.put_blob(brief) if brief else None
         payload = {
             "topic": clean_topic,
@@ -143,26 +151,51 @@ class CollabEngine:
             "run_id": run_id,
             "milestone_ref": milestone_ref,
             "phase": phase,
+            "creator_pane_id": clean_creator_pane,
+            "creator_session_id": clean_creator_sid,
         }
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             r_id, m_id, linked_phase = self._validate_run_link(conn, run_id, milestone_ref, phase)
             conv_id = self._next_prefixed_code(conn, "conversations", "conversation_id", "D")
             first_floor = norm_parts[0]["name"]
-            creator_sid = (
+            now = utc_now()
+            creator_sid: str | None = clean_creator_sid or (
                 str(self.store.bound_session["session_id"])
                 if self.store.bound_session is not None
                 else None
             )
-            now = utc_now()
+            if creator_sid is None and r_id is None and (clean_creator_pane or clean_creator_ref):
+                creator_sid = new_id("ses")
+                creator_hname = normalize_herdr_name(f"creator-{creator_sid[-6:]}")
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, workflow_kind, workflow_id, milestone_id, role,
+                        agent_name, herdr_name, harness, model, pane_id, harness_session_ref,
+                        generation, status, created_at, updated_at
+                    ) VALUES (?, 'discuss', ?, ?, 'creator', 'creator', ?, ?, NULL, ?, ?, 1, 'active', ?, ?)
+                    """,
+                    (
+                        creator_sid,
+                        conv_id,
+                        m_id,
+                        creator_hname,
+                        clean_creator_harness,
+                        clean_creator_pane,
+                        clean_creator_ref,
+                        now,
+                        now,
+                    ),
+                )
             conn.execute(
                 """
                 INSERT INTO conversations (
                     conversation_id, run_id, milestone_id, phase, mode, topic,
                     brief_blob_sha256, participants_json, floor_holder,
                     round_number, max_rounds, status, dissent_json, creator_session_id,
-                    revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', ?, 1, ?, ?)
+                    creator_pane_id, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', '[]', ?, ?, 1, ?, ?)
                 """,
                 (
                     conv_id,
@@ -176,6 +209,7 @@ class CollabEngine:
                     first_floor,
                     int(max_rounds),
                     creator_sid,
+                    clean_creator_pane,
                     now,
                     now,
                 ),
@@ -211,7 +245,7 @@ class CollabEngine:
                 target_role=first_floor,
                 payload={"mode": mode, "floor_holder": first_floor, "topic": clean_topic},
             )
-            return {
+            out: dict[str, Any] = {
                 "conversation_id": conv_id,
                 "mode": mode,
                 "status": "open",
@@ -223,6 +257,9 @@ class CollabEngine:
                 "revision": 1,
                 "event_id": event_id,
             }
+            if creator_sid:
+                out["creator_session_id"] = creator_sid
+            return out
 
         return self.store.run_idempotent(request_id, "discuss.create", caller, payload, op)
 
@@ -371,6 +408,9 @@ class CollabEngine:
                 (now, conversation_id, sender),
             )
             if cap_reached:
+                cap_payload: dict[str, Any] = {"seq": seq, "round_number": cur_round, "max_rounds": max_rounds}
+                if conv["creator_session_id"]:
+                    cap_payload["creator_session_id"] = str(conv["creator_session_id"])
                 event_id = self.store.emit_event(
                     conn,
                     "discuss",
@@ -378,7 +418,7 @@ class CollabEngine:
                     "discuss.round_cap",
                     milestone_id=conv["milestone_id"],
                     target_role="planner",
-                    payload={"seq": seq, "round_number": cur_round, "max_rounds": max_rounds},
+                    payload=cap_payload,
                 )
             else:
                 event_id = self.store.emit_event(
@@ -543,6 +583,10 @@ class CollabEngine:
         run_id: str | None = None,
         milestone_ref: str | None = None,
         phase: str | None = None,
+        creator_pane_id: str | None = None,
+        creator_harness: str | None = None,
+        creator_session_ref: str | None = None,
+        creator_session_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         authorize(caller, "spawn.create")
@@ -584,6 +628,10 @@ class CollabEngine:
                 }
             )
 
+        clean_creator_pane = (creator_pane_id or "").strip() or None
+        clean_creator_harness = (creator_harness or "").strip() or None
+        clean_creator_ref = (creator_session_ref or "").strip() or None
+        clean_creator_sid = (creator_session_id or "").strip() or None
         payload = {
             "workers": prepared,
             "wake_mode": wake_mode,
@@ -591,6 +639,8 @@ class CollabEngine:
             "run_id": run_id,
             "milestone_ref": milestone_ref,
             "phase": phase,
+            "creator_pane_id": clean_creator_pane,
+            "creator_session_id": clean_creator_sid,
         }
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -604,6 +654,34 @@ class CollabEngine:
                     max_spawn_num = max(max_spawn_num, int(sid[1:]))
 
             now = utc_now()
+            creator_sid: str | None = clean_creator_sid or (
+                str(self.store.bound_session["session_id"])
+                if self.store.bound_session is not None
+                else None
+            )
+            if creator_sid is None and r_id is None and (clean_creator_pane or clean_creator_ref):
+                creator_sid = new_id("ses")
+                creator_hname = normalize_herdr_name(f"creator-{creator_sid[-6:]}")
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, workflow_kind, workflow_id, milestone_id, role,
+                        agent_name, herdr_name, harness, model, pane_id, harness_session_ref,
+                        generation, status, created_at, updated_at
+                    ) VALUES (?, 'spawn', ?, ?, 'creator', 'creator', ?, ?, NULL, ?, ?, 1, 'active', ?, ?)
+                    """,
+                    (
+                        creator_sid,
+                        batch_id,
+                        m_id,
+                        creator_hname,
+                        clean_creator_harness,
+                        clean_creator_pane,
+                        clean_creator_ref,
+                        now,
+                        now,
+                    ),
+                )
             created_spawns: list[dict[str, Any]] = []
             for idx, item in enumerate(prepared):
                 max_spawn_num += 1
@@ -638,9 +716,10 @@ class CollabEngine:
                     INSERT INTO spawns (
                         spawn_id, batch_id, seq, run_id, milestone_id, phase, worker_name,
                         harness, model, write_policy, wake_mode, max_parallel,
-                        brief_blob_sha256, output_path, status, session_id, revision,
+                        brief_blob_sha256, output_path, status, session_id,
+                        creator_session_id, creator_pane_id, revision,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         spawn_id,
@@ -659,6 +738,8 @@ class CollabEngine:
                         item["output_path"],
                         spawn_status,
                         ses_id,
+                        creator_sid,
+                        clean_creator_pane,
                         now,
                         now,
                     ),
@@ -682,7 +763,7 @@ class CollabEngine:
                 target_role="spawn_worker",
                 payload={"batch_id": batch_id, "count": len(created_spawns), "wake_mode": wake_mode},
             )
-            return {
+            out: dict[str, Any] = {
                 "batch_id": batch_id,
                 "wake_mode": wake_mode,
                 "max_parallel": int(max_parallel),
@@ -692,6 +773,9 @@ class CollabEngine:
                 "spawns": created_spawns,
                 "event_id": event_id,
             }
+            if creator_sid:
+                out["creator_session_id"] = creator_sid
+            return out
 
         return self.store.run_idempotent(request_id, "spawn.create", caller, payload, op)
 
@@ -780,7 +864,11 @@ class CollabEngine:
                 ).fetchone()[0]
             )
             event_id: int | None = None
+            creator_sid = str(sp["creator_session_id"] or "").strip() or None
             if sp["wake_mode"] == "each":
+                ev_p: dict[str, Any] = {"spawn_id": spawn_id, "status": status, "remaining": remaining}
+                if creator_sid:
+                    ev_p["creator_session_id"] = creator_sid
                 event_id = self.store.emit_event(
                     conn,
                     "spawn",
@@ -788,9 +876,12 @@ class CollabEngine:
                     "spawn.worker_done",
                     milestone_id=sp["milestone_id"],
                     target_role="planner",
-                    payload={"spawn_id": spawn_id, "status": status, "remaining": remaining},
+                    payload=ev_p,
                 )
             elif remaining == 0:
+                ev_p = {"batch_id": batch_id}
+                if creator_sid:
+                    ev_p["creator_session_id"] = creator_sid
                 event_id = self.store.emit_event(
                     conn,
                     "spawn",
@@ -798,7 +889,7 @@ class CollabEngine:
                     "spawn.batch_done",
                     milestone_id=sp["milestone_id"],
                     target_role="planner",
-                    payload={"batch_id": batch_id},
+                    payload=ev_p,
                 )
 
             return {
@@ -889,5 +980,7 @@ class CollabEngine:
             "phase": head["phase"],
             "wake_mode": head["wake_mode"],
             "max_parallel": int(head["max_parallel"]),
+            "creator_session_id": head["creator_session_id"],
+            "creator_pane_id": head["creator_pane_id"],
             "workers": workers,
         }

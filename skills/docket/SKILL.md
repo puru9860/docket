@@ -5,11 +5,12 @@ description: Coordinate multi-agent coding runs (2-role or 3-role), visible peer
 
 # Docket V2
 
-Docket unifies three peer workflows on one `.docket/v2/state.db` SQLite WAL store:
+Docket unifies three peer workflows on one `.docket/v2/state.db` SQLite WAL store, plus an optional multi-project FirstMate-style Orchestrator (`orchestrator`):
 
+- **Orchestrator (`orchestrator`):** Single user-facing chat pane coordinating delegated 2-role/3-role coding runs (`run create --delegate`), parallel spawns, and discussions across multiple projects without binding the chat pane to one run.
 - **Coding runs (`run`, `milestone`, `plan`, `submit`, `decide`, `dispute`, `answer`):** Supports 2-role and 3-role with 1 contract and 1 review per milestone, Boundary Failure-Trace Tables, Accepted Limitations (`limitation`), and human-only out-of-scope decisions.
 - **Discussions (`discuss`):** 2-party (`pair`) or 2-4 peer (`group`) visible debates with floor control and named dissent, standalone or embedded inside a run phase.
-- **Spawns (`spawn`):** 1-8 fresh context-isolated workers (`--max-parallel`, `--wake each|all`), standalone or read-only/isolated inside a run phase.
+- **Spawns (`spawn`):** 1-8 fresh context-isolated workers (`--max-parallel`, `--wake each|all`), standalone or read-only/isolated inside a run phase; standalone batches automatically record the calling pane and wake it when done.
 
 ## Invocation Path
 
@@ -37,6 +38,23 @@ docket run finish --run-id <run_id>
 
 Builders submit with `docket submit --run-id <run_id> --milestone M01 --capture-git --run-verify --summary "..."`; reviewers decide with `docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --evidence-sha256 <sha256> --expected-revision <rev> --caller reviewer`.
 
+## Orchestrator (Multi-Project & Delegated Runs)
+
+```bash
+# Attach current chat pane as FirstMate orchestrator (or launch a dedicated pane)
+docket orchestrator attach --name firstmate --harness claude --start-conductor
+docket orchestrator start --name firstmate --harness claude --model opus
+
+# Delegate a 2-role or 3-role coding run to its own visible pane (keeps chat pane free)
+docket run create --project . --title "Fix auth race" --goal "..." --role-mode 2-role --repo-root . --delegate --planner-harness claude
+
+# Cross-project status, multi-project conductor, and clean shutdown
+docket orchestrator status
+docket orchestrator conduct --timeout 0
+docket orchestrator stop
+docket help orchestrator
+```
+
 ## Discussions and Spawns
 
 ```bash
@@ -46,7 +64,9 @@ docket discuss post --conversation <conversation_id> --sender opus --kind propos
 docket discuss conclude --conversation <conversation_id> --summary "..."
 
 # Parallel subagents (standalone or add --run-id / --milestone / --phase)
+# Automatically records calling pane and notifies it on completion via conductor / Stop hook
 docket spawn create --project . --workers-json @workers.json --wake all --max-parallel 4
+docket conduct --project . --timeout 1800
 docket spawn complete --spawn <spawn_id> --summary "..." --caller spawn_worker
 docket spawn show --batch <batch_id>
 ```

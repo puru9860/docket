@@ -38,8 +38,13 @@ if [ "$SKIP_SENT" = "1" ]; then
   EXTRA_ARGS+=(--skip-sent)
 fi
 
-out="$(python3 "$DOCKET" watch --project "$ROOT" --session-id "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" "${EXTRA_ARGS[@]}" 2>"$ERR")"
-code=$?
+if [ "$ROOT" = "__orchestrator__" ]; then
+  out="$(python3 "$DOCKET" watch --orchestrator "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" "${EXTRA_ARGS[@]}" 2>"$ERR")"
+  code=$?
+else
+  out="$(python3 "$DOCKET" watch --project "$ROOT" --session-id "$SESSION_ID" --timeout "${DOCKET_WATCH_TIMEOUT:-1}" "${EXTRA_ARGS[@]}" 2>"$ERR")"
+  code=$?
+fi
 case "$code" in
   3)
     if [ -n "$out" ]; then

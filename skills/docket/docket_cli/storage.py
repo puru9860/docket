@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS runs (
     revision INTEGER NOT NULL DEFAULT 1,
     config_json TEXT NOT NULL DEFAULT '{}',
     integration_json TEXT,
+    delegated INTEGER NOT NULL DEFAULT 0 CHECK (delegated IN (0, 1)),
+    orchestrator_id TEXT,
+    orchestrator_pane_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     finished_at TEXT
@@ -291,6 +294,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     conclusion_summary TEXT,
     dissent_json TEXT NOT NULL DEFAULT '[]',
     creator_session_id TEXT,
+    creator_pane_id TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -356,6 +360,8 @@ CREATE TABLE IF NOT EXISTS spawns (
     result_summary TEXT,
     error_text TEXT,
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    creator_session_id TEXT,
+    creator_pane_id TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -438,6 +444,12 @@ ADDITIVE_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("contracts", "critique_scope_json", "TEXT"),
     ("deliveries", "unconfirmed_alerted_at", "TEXT"),
     ("contracts", "non_goals_json", "TEXT"),
+    ("runs", "delegated", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "orchestrator_id", "TEXT"),
+    ("runs", "orchestrator_pane_id", "TEXT"),
+    ("conversations", "creator_pane_id", "TEXT"),
+    ("spawns", "creator_session_id", "TEXT"),
+    ("spawns", "creator_pane_id", "TEXT"),
 )
 
 class DocketStore:

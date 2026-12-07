@@ -36,6 +36,7 @@ from .feedback import (
     review_profile_candidates,
 )
 from .herdr import HerdrClient
+from .orchestrator import OrchestratorHub, _detect_env_session_ref
 from .prompts import (
     get_help_text,
     render_builder_prompt,
@@ -196,6 +197,46 @@ def render_evidence_text(ev: dict[str, Any], project: Path, milestone: str) -> s
     return "\n".join(lines)
 
 
+def render_orchestrator_status_text(data: dict[str, Any]) -> str:
+    orchs = data.get("orchestrators") or []
+    if not orchs:
+        return "orchestrators: none (attach via `docket orchestrator attach` or launch via `docket orchestrator start`)"
+    lines: list[str] = []
+    for orch in orchs:
+        pane = orch.get("pane_id") or "unbound"
+        cond = orch.get("conductor_pane_id") or "none"
+        lines.append(
+            f"orchestrator {orch['orchestrator_id']} ({orch['name']}) [{orch['status']}] "
+            f"pane={pane} harness={orch.get('harness') or '?'} conductor={cond}"
+        )
+        dels = orch.get("delegations") or []
+        if not dels:
+            lines.append("  delegations: (none)")
+            continue
+        for d in dels:
+            kind = d["workflow_kind"]
+            wid = d["workflow_id"]
+            proj = d["project_root"]
+            live = d.get("live_status") or d["status"]
+            if kind == "run":
+                ms_str = ", ".join(
+                    f"{m['code']}:{m['status']}" for m in (d.get("milestones") or [])
+                ) or "no milestones"
+                qs = d.get("open_questions") or []
+                q_str = f" | open questions: {', '.join(q['code'] for q in qs)}" if qs else ""
+                lines.append(f"  [run] {wid} ({live}) {d.get('title') or d['title']} @ {proj} | {ms_str}{q_str}")
+            elif kind == "spawn":
+                ws = d.get("workers") or []
+                w_str = ", ".join(f"{w['worker_name']}:{w['status']}" for w in ws) or "none"
+                lines.append(f"  [spawn] {wid} ({live}) @ {proj} | {w_str}")
+            else:
+                lines.append(
+                    f"  [discuss] {wid} ({live}) {d.get('topic') or d['title']} @ {proj} | "
+                    f"round {d.get('round', '?')}/{d.get('max_rounds', '?')} floor={d.get('floor_holder') or '-'}"
+                )
+    return "\n".join(lines)
+
+
 def make_common_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -274,8 +315,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--reviewer-model")
     p_rc.add_argument(
         "--planner-pane-id",
-        default=os.environ.get("HERDR_PANE_ID") or None,
-        help="Herdr pane of the planner (default: HERDR_PANE_ID of the creating pane)",
+        default=None,
+        help="Herdr pane of the planner (default: HERDR_PANE_ID unless --delegate is used)",
+    )
+    p_rc.add_argument(
+        "--delegate",
+        action="store_true",
+        help="Launch the run planner (and 2-role builder) in its own visible Herdr pane; keep caller pane unbound as orchestrator",
+    )
+    p_rc.add_argument(
+        "--local",
+        action="store_true",
+        help="Force local planner binding even when invoked from an active orchestrator pane",
+    )
+    p_rc.add_argument(
+        "--orchestrator",
+        dest="orchestrator_id",
+        help="Orchestrator ID supervising a delegated run (auto-detected if omitted)",
+    )
+    p_rc.add_argument(
+        "--orchestrator-pane-id",
+        default=None,
+        help="Herdr pane of the supervising orchestrator for a delegated run (default: HERDR_PANE_ID)",
     )
 
     p_rf = run_sub.add_parser("finish", parents=[common])
@@ -485,6 +546,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--run-id")
     p_dc.add_argument("--milestone")
     p_dc.add_argument("--phase", choices=["plan", "build", "review"])
+    p_dc.add_argument(
+        "--creator-pane-id",
+        default=None,
+        help="Herdr pane to notify on standalone discussion round cap (default: HERDR_PANE_ID)",
+    )
+    p_dc.add_argument("--creator-session-ref", help="Native harness session ID for Stop-hook routing")
 
     p_dp = disc_sub.add_parser("post", parents=[common])
     p_dp.add_argument("--conversation", required=True)
@@ -516,6 +583,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--run-id")
     p_sc.add_argument("--milestone")
     p_sc.add_argument("--phase", choices=["plan", "build", "review"])
+    p_sc.add_argument(
+        "--creator-pane-id",
+        default=None,
+        help="Herdr pane to notify when standalone spawn workers complete (default: HERDR_PANE_ID)",
+    )
+    p_sc.add_argument("--creator-session-ref", help="Native harness session ID for Stop-hook routing")
 
     p_sd = sp_sub.add_parser("complete", parents=[common])
     p_sd.add_argument("--spawn", required=True)
@@ -601,6 +674,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--workflow-id")
     p_watch.add_argument("--target-role")
     p_watch.add_argument("--session-id")
+    p_watch.add_argument("--orchestrator", dest="orchestrator_id", help="Watch all projects tracked by this orchestrator")
     p_watch.add_argument("--skip-sent", action="store_true")
     p_watch.add_argument("--timeout", type=float, default=1.0)
     p_watch.add_argument("--poll-interval", type=float, default=0.05)
@@ -646,6 +720,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_sreg.add_argument("--pane-id")
     p_sreg.add_argument("--harness-session-ref")
 
+    # orchestrator (FirstMate multi-project hub)
+    p_orch = sub.add_parser("orchestrator", parents=[common], help="FirstMate-style multi-project orchestrator hub")
+    orch_sub = p_orch.add_subparsers(dest="subcmd", required=True)
+
+    p_oa = orch_sub.add_parser("attach", parents=[common], help="Attach current chat pane/session as orchestrator")
+    p_oa.add_argument("--name", default="firstmate")
+    p_oa.add_argument("--pane-id")
+    p_oa.add_argument("--harness")
+    p_oa.add_argument("--model")
+    p_oa.add_argument("--harness-session-ref")
+    p_oa.add_argument("--start-conductor", action="store_true", help="Launch companion multi-project conductor pane")
+
+    p_os = orch_sub.add_parser("start", parents=[common], help="Launch a dedicated visible Herdr orchestrator pane")
+    p_os.add_argument("--name", default="firstmate")
+    p_os.add_argument("--harness", default="claude")
+    p_os.add_argument("--model")
+    p_os.add_argument("--cwd")
+    p_os.add_argument("--no-conductor", action="store_true", help="Do not auto-start companion conductor pane")
+
+    p_ost = orch_sub.add_parser("status", parents=[common], help="Show cross-project status of delegated work")
+    p_ost.add_argument("--orchestrator", dest="orchestrator_id")
+
+    p_oreg = orch_sub.add_parser("register", parents=[common], help="Track an existing project workflow under an orchestrator")
+    p_oreg.add_argument("--orchestrator", dest="orchestrator_id")
+    p_oreg.add_argument("--workflow-kind", required=True, choices=["run", "spawn", "discuss"])
+    p_oreg.add_argument("--workflow-id", required=True)
+    p_oreg.add_argument("--title", default="")
+
+    p_oc = orch_sub.add_parser("conduct", parents=[common], help="Run multi-project conductor across all tracked projects")
+    p_oc.add_argument("--orchestrator", dest="orchestrator_id")
+    p_oc.add_argument("--once", action="store_true")
+    p_oc.add_argument("--max-steps", type=int, default=None)
+    p_oc.add_argument("--poll-interval", type=float, default=0.5)
+    p_oc.add_argument("--timeout", type=float, default=None, help="Seconds to run (0 = continuous until stopped)")
+
+    p_ox = orch_sub.add_parser("stop", parents=[common], help="Close an orchestrator registration")
+    p_ox.add_argument("--orchestrator", dest="orchestrator_id")
+
     return parser
 
 
@@ -674,7 +786,7 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
     if (
         env_session_id
         and store.db_path.is_file()
-        and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch"}
+        and args.cmd not in {"init", "db-info", "version", "help", "hook-resolve", "doctor", "watch", "orchestrator"}
     ):
         requested, bound_meta = resolve_and_authorize_bound_session(
             store,
@@ -703,12 +815,101 @@ def _resolve_caller(args: argparse.Namespace, store: DocketStore) -> str:
         return env_caller
     if env_role:
         return env_role
+    if os.environ.get("DOCKET_ORCHESTRATOR_ID", "").strip():
+        return "orchestrator"
+    env_pane = os.environ.get("HERDR_PANE_ID", "").strip()
+    if env_pane:
+        hub = OrchestratorHub(state_dir=resolve_state_dir())
+        if hub.db_path.is_file() and hub.find_active(pane_id=env_pane) is not None:
+            return "orchestrator"
     return "planner"
 
 
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
     if args.cmd == "version":
         return {"version": VERSION, "schema_version": SCHEMA_VERSION}
+
+    if args.cmd == "orchestrator":
+        hub = OrchestratorHub(state_dir=resolve_state_dir())
+        cfg_dir = resolve_config_dir()
+        if args.subcmd == "attach":
+            pane_hint = (args.pane_id or os.environ.get("HERDR_PANE_ID") or "").strip() or None
+            herdr_client = HerdrClient(Path.cwd()) if (pane_hint or args.start_conductor) else None
+            return hub.attach(
+                name=args.name,
+                pane_id=pane_hint,
+                harness=args.harness,
+                model=args.model,
+                harness_session_ref=args.harness_session_ref,
+                herdr=herdr_client,
+                start_conductor=bool(args.start_conductor),
+                config_dir=cfg_dir,
+            )
+        if args.subcmd == "start":
+            target_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
+            return hub.start(
+                HerdrClient(target_cwd),
+                name=args.name,
+                harness=args.harness,
+                model=args.model,
+                cwd=target_cwd,
+                start_conductor=not bool(args.no_conductor),
+                config_dir=cfg_dir,
+            )
+        if args.subcmd == "status":
+            oid = (args.orchestrator_id or os.environ.get("DOCKET_ORCHESTRATOR_ID") or "").strip() or None
+            pane = os.environ.get("HERDR_PANE_ID", "").strip() or None
+            return hub.status(orchestrator_id=oid, pane_id=pane)
+        if args.subcmd == "register":
+            oid = (args.orchestrator_id or os.environ.get("DOCKET_ORCHESTRATOR_ID") or "").strip() or None
+            if not oid:
+                found = hub.find_active(pane_id=os.environ.get("HERDR_PANE_ID", "").strip() or None)
+                if found is None:
+                    raise ValidationError("ORCHESTRATOR_REQUIRED", "Specify --orchestrator or attach an active orchestrator first.")
+                oid = found["orchestrator_id"]
+            proj_path = Path(getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))).resolve()
+            return hub.register_delegation(
+                oid,
+                project_root=proj_path,
+                workflow_kind=args.workflow_kind,
+                workflow_id=args.workflow_id,
+                title=args.title,
+            )
+        if args.subcmd == "conduct":
+            oid = (args.orchestrator_id or os.environ.get("DOCKET_ORCHESTRATOR_ID") or "").strip() or None
+            if not oid:
+                found = hub.find_active(pane_id=os.environ.get("HERDR_PANE_ID", "").strip() or None)
+                if found is None:
+                    raise ValidationError("ORCHESTRATOR_REQUIRED", "Specify --orchestrator or attach an active orchestrator first.")
+                oid = found["orchestrator_id"]
+            if args.once:
+                return hub.conduct_step(oid, config_dir=cfg_dir)
+            max_steps = args.max_steps if args.max_steps is not None else (0 if args.timeout is not None else 20)
+            return hub.conduct_loop(
+                oid,
+                config_dir=cfg_dir,
+                max_steps=max_steps,
+                poll_interval=args.poll_interval,
+                timeout=args.timeout,
+            )
+        if args.subcmd == "stop":
+            oid = (args.orchestrator_id or os.environ.get("DOCKET_ORCHESTRATOR_ID") or "").strip() or None
+            if not oid:
+                found = hub.find_active(pane_id=os.environ.get("HERDR_PANE_ID", "").strip() or None)
+                if found is None:
+                    raise ValidationError("ORCHESTRATOR_REQUIRED", "Specify --orchestrator or attach an active orchestrator first.")
+                oid = found["orchestrator_id"]
+            return hub.stop(oid, herdr=HerdrClient(Path.cwd()))
+
+    if args.cmd == "watch" and getattr(args, "orchestrator_id", None):
+        hub = OrchestratorHub(state_dir=resolve_state_dir())
+        exit_code, payload = hub.watch_orchestrator(
+            args.orchestrator_id,
+            timeout=args.timeout,
+            poll_interval=args.poll_interval,
+            skip_sent=args.skip_sent,
+        )
+        return {"__exit_code__": exit_code, **payload}
 
     project_arg = getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))
     store = DocketStore(Path(project_arg).resolve())
@@ -738,6 +939,37 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 
     if args.cmd == "run":
         if args.subcmd == "create":
+            state_dir = resolve_state_dir()
+            hub = OrchestratorHub(state_dir=state_dir)
+            env_pane = os.environ.get("HERDR_PANE_ID", "").strip() or None
+            req_orch_id = (args.orchestrator_id or os.environ.get("DOCKET_ORCHESTRATOR_ID") or "").strip() or None
+            active_orch = (
+                hub.find_active(orchestrator_id=req_orch_id, pane_id=None if req_orch_id else env_pane)
+                if hub.db_path.is_file()
+                else None
+            )
+            is_delegated = bool(args.delegate) or (active_orch is not None and not bool(args.local))
+            eff_planner_harness = args.planner_harness or ("claude" if is_delegated else None)
+            orch_pane = (
+                (args.orchestrator_pane_id or "").strip()
+                or (str(active_orch["pane_id"] or "").strip() if active_orch else "")
+                or (env_pane or "")
+            ) or None
+            orch_ref = (
+                (str(active_orch["harness_session_ref"] or "").strip() if active_orch else "")
+                or (_detect_env_session_ref() or "")
+            ) or None
+            orch_harness = (str(active_orch["harness"] or "").strip() if active_orch else "") or None
+            if not orch_harness:
+                if os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip():
+                    orch_harness = "claude"
+                elif os.environ.get("CODEX_THREAD_ID", "").strip():
+                    orch_harness = "codex"
+                elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip():
+                    orch_harness = "agy"
+            orch_transcript = (str(active_orch["transcript_path"] or "").strip() if active_orch else "") or None
+            orch_id = active_orch["orchestrator_id"] if active_orch else req_orch_id
+
             created = engine.create_run(
                 caller,
                 title=args.title,
@@ -745,28 +977,52 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 role_mode=args.role_mode,
                 authority_mode=args.authority_mode,
                 repo_root=args.repo_root,
-                planner_harness=args.planner_harness,
+                planner_harness=eff_planner_harness,
                 planner_model=args.planner_model,
                 reviewer_harness=args.reviewer_harness,
                 reviewer_model=args.reviewer_model,
+                delegated=is_delegated,
+                orchestrator_id=orch_id if is_delegated else None,
+                orchestrator_pane_id=orch_pane if is_delegated else None,
+                orchestrator_harness=orch_harness if is_delegated else None,
+                orchestrator_session_ref=orch_ref if is_delegated else None,
+                orchestrator_transcript_path=orch_transcript if is_delegated else None,
                 request_id=request_id,
             )
-            pane = (args.planner_pane_id or "").strip()
-            with store.read_tx() as conn:
-                run_status = conn.execute("SELECT status FROM runs WHERE run_id = ?", (created["run_id"],)).fetchone()
-                has_planner = conn.execute(
-                    """
-                    SELECT 1 FROM sessions WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
-                      AND status IN ('pending', 'active', 'idle')
-                    """,
-                    (created["run_id"],),
-                ).fetchone()
-            # Only the first registration on a live run binds the creator pane, so a replayed create keeps a
-            # newer binding and never revives a cancelled or finished run.
-            if pane and has_planner is None and run_status is not None and run_status["status"] == "active":
-                register_session_hook(
-                    store, role="planner", run_id=created["run_id"], pane_id=pane, state_dir=resolve_state_dir()
-                )
+            if is_delegated:
+                if created.get("orchestrator_session_id"):
+                    register_session_hook(
+                        store,
+                        session_id=str(created["orchestrator_session_id"]),
+                        pane_id=orch_pane,
+                        harness_session_ref=orch_ref,
+                        state_dir=state_dir,
+                    )
+                if active_orch is not None:
+                    hub.register_delegation(
+                        active_orch["orchestrator_id"],
+                        project_root=store.project_root,
+                        workflow_kind="run",
+                        workflow_id=created["run_id"],
+                        title=args.title,
+                    )
+            else:
+                pane = (args.planner_pane_id if args.planner_pane_id is not None else (env_pane or "")).strip()
+                with store.read_tx() as conn:
+                    run_status = conn.execute("SELECT status FROM runs WHERE run_id = ?", (created["run_id"],)).fetchone()
+                    has_planner = conn.execute(
+                        """
+                        SELECT 1 FROM sessions WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                          AND status IN ('pending', 'active', 'idle')
+                        """,
+                        (created["run_id"],),
+                    ).fetchone()
+                # Only the first registration on a live run binds the creator pane, so a replayed create keeps a
+                # newer binding and never revives a cancelled or finished run.
+                if pane and has_planner is None and run_status is not None and run_status["status"] == "active":
+                    register_session_hook(
+                        store, role="planner", run_id=created["run_id"], pane_id=pane, state_dir=state_dir
+                    )
             # The response stays exactly the recorded run.create result; the planner binding is visible in status.
             return created
         if args.subcmd == "finish":
@@ -1018,8 +1274,27 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 
     if args.cmd == "discuss":
         if args.subcmd == "create":
+            state_dir = resolve_state_dir()
+            hub = OrchestratorHub(state_dir=state_dir)
+            env_pane = os.environ.get("HERDR_PANE_ID", "").strip() or None
+            creator_pane = (args.creator_pane_id if args.creator_pane_id is not None else env_pane) or None
+            active_orch = (
+                hub.find_active(
+                    orchestrator_id=os.environ.get("DOCKET_ORCHESTRATOR_ID", "").strip() or None,
+                    pane_id=creator_pane,
+                )
+                if hub.db_path.is_file()
+                else None
+            )
+            eff_pane = creator_pane or (str(active_orch["pane_id"] or "").strip() if active_orch else None) or None
+            eff_ref = (
+                (args.creator_session_ref or "").strip()
+                or (str(active_orch["harness_session_ref"] or "").strip() if active_orch else "")
+                or (_detect_env_session_ref() or "")
+            ) or None
+            eff_harness = (str(active_orch["harness"] or "").strip() if active_orch else "") or None
             brief = _read_text_or_file(args.brief, args.brief_file) or ""
-            return collab.create_discussion(
+            created_disc = collab.create_discussion(
                 caller,
                 topic=args.topic,
                 mode=args.mode,
@@ -1029,8 +1304,28 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 run_id=args.run_id,
                 milestone_ref=args.milestone,
                 phase=args.phase,
+                creator_pane_id=eff_pane if args.run_id is None else None,
+                creator_harness=eff_harness if args.run_id is None else None,
+                creator_session_ref=eff_ref if args.run_id is None else None,
                 request_id=request_id,
             )
+            if args.run_id is None and created_disc.get("creator_session_id"):
+                register_session_hook(
+                    store,
+                    session_id=str(created_disc["creator_session_id"]),
+                    pane_id=eff_pane,
+                    harness_session_ref=eff_ref,
+                    state_dir=state_dir,
+                )
+            if active_orch is not None:
+                hub.register_delegation(
+                    active_orch["orchestrator_id"],
+                    project_root=store.project_root,
+                    workflow_kind="discuss",
+                    workflow_id=created_disc["conversation_id"],
+                    title=args.topic,
+                )
+            return created_disc
         if args.subcmd == "post":
             body = _read_text_or_file(args.body, args.body_file) or ""
             return collab.post_message(
@@ -1059,7 +1354,26 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 
     if args.cmd == "spawn":
         if args.subcmd == "create":
-            return collab.create_spawn_batch(
+            state_dir = resolve_state_dir()
+            hub = OrchestratorHub(state_dir=state_dir)
+            env_pane = os.environ.get("HERDR_PANE_ID", "").strip() or None
+            creator_pane = (args.creator_pane_id if args.creator_pane_id is not None else env_pane) or None
+            active_orch = (
+                hub.find_active(
+                    orchestrator_id=os.environ.get("DOCKET_ORCHESTRATOR_ID", "").strip() or None,
+                    pane_id=creator_pane,
+                )
+                if hub.db_path.is_file()
+                else None
+            )
+            eff_pane = creator_pane or (str(active_orch["pane_id"] or "").strip() if active_orch else None) or None
+            eff_ref = (
+                (args.creator_session_ref or "").strip()
+                or (str(active_orch["harness_session_ref"] or "").strip() if active_orch else "")
+                or (_detect_env_session_ref() or "")
+            ) or None
+            eff_harness = (str(active_orch["harness"] or "").strip() if active_orch else "") or None
+            created_sp = collab.create_spawn_batch(
                 caller,
                 workers=_load_json_input(args.workers_json),
                 wake_mode=args.wake,
@@ -1067,8 +1381,29 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 run_id=args.run_id,
                 milestone_ref=args.milestone,
                 phase=args.phase,
+                creator_pane_id=eff_pane if args.run_id is None else None,
+                creator_harness=eff_harness if args.run_id is None else None,
+                creator_session_ref=eff_ref if args.run_id is None else None,
                 request_id=request_id,
             )
+            if args.run_id is None and created_sp.get("creator_session_id"):
+                register_session_hook(
+                    store,
+                    session_id=str(created_sp["creator_session_id"]),
+                    pane_id=eff_pane,
+                    harness_session_ref=eff_ref,
+                    state_dir=state_dir,
+                )
+            if active_orch is not None:
+                worker_names = ", ".join(w["worker_name"] for w in created_sp.get("spawns") or [])
+                hub.register_delegation(
+                    active_orch["orchestrator_id"],
+                    project_root=store.project_root,
+                    workflow_kind="spawn",
+                    workflow_id=created_sp["batch_id"],
+                    title=worker_names,
+                )
+            return created_sp
         if args.subcmd == "complete":
             res_text = _read_text_or_file(args.result, args.result_file) or ""
             return collab.complete_spawn(
@@ -1296,6 +1631,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "watch" and not as_json:
             if payload.get("banner"):
                 print(payload["banner"])
+        elif args.cmd == "orchestrator" and getattr(args, "subcmd", None) == "status" and not as_json:
+            print(render_orchestrator_status_text(payload))
         elif args.cmd in {"status", "evidence"} and not as_json:
             project = Path(getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))).resolve()
             if args.cmd == "status":

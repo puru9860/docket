@@ -52,27 +52,174 @@ def _workflow_is_active(
     return False
 
 
+def _creator_has_pending_spawn_event(conn: sqlite3.Connection, batch_id: str, ses: sqlite3.Row) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM events e
+        WHERE e.workflow_kind = 'spawn' AND e.workflow_id = ?
+          AND e.event_type IN ('spawn.worker_done', 'spawn.batch_done')
+          AND e.event_id > ?
+          AND NOT EXISTS (
+              SELECT 1 FROM deliveries d
+              WHERE d.event_id = e.event_id AND d.session_id = ? AND d.generation = ?
+                AND d.status = 'picked_up'
+          )
+        LIMIT 1
+        """,
+        (batch_id, int(ses["last_seen_event_id"] or 0), str(ses["session_id"]), int(ses["generation"])),
+    ).fetchone()
+    return row is not None
+
+
+def _creator_has_pending_discuss_event(conn: sqlite3.Connection, conv_id: str, ses: sqlite3.Row) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM events e
+        WHERE e.workflow_kind = 'discuss' AND e.workflow_id = ?
+          AND e.event_type = 'discuss.round_cap'
+          AND e.event_id > ?
+          AND NOT EXISTS (
+              SELECT 1 FROM deliveries d
+              WHERE d.event_id = e.event_id AND d.session_id = ? AND d.generation = ?
+                AND d.status = 'picked_up'
+          )
+        LIMIT 1
+        """,
+        (conv_id, int(ses["last_seen_event_id"] or 0), str(ses["session_id"]), int(ses["generation"])),
+    ).fetchone()
+    return row is not None
+
+
 def _session_workflow(
     conn: sqlite3.Connection, ses: sqlite3.Row
 ) -> tuple[str, str, set[str], bool]:
     kind = str(ses["workflow_kind"])
     wid = str(ses["workflow_id"])
-    targets = {str(ses["role"]), str(ses["agent_name"])}
+    role = str(ses["role"])
+    targets = {role, str(ses["agent_name"])}
     if kind == "spawn":
+        if role == "creator":
+            targets.add("planner")
+            active = _workflow_is_active(conn, kind, wid) or _creator_has_pending_spawn_event(conn, wid, ses)
+            return (kind, wid, targets, active)
         sp = conn.execute(
             "SELECT batch_id, status FROM spawns WHERE spawn_id = ?", (wid,)
         ).fetchone()
         if sp is None or sp["status"] != "running":
             return (kind, wid, targets, False)
         wid = str(sp["batch_id"])
+    elif kind == "discuss" and role == "creator":
+        targets.add("planner")
+        active = _workflow_is_active(conn, kind, wid) or _creator_has_pending_discuss_event(conn, wid, ses)
+        return (kind, wid, targets, active)
+    elif kind == "run" and role == "orchestrator":
+        targets.update({"planner", "human"})
     active = _workflow_is_active(conn, kind, wid)
     return (kind, wid, targets, active)
 
 
-def _prune_stale_hook_root(roots: Path, old_ref: str | None) -> None:
+def _read_hook_subscriptions(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(parsed, dict):
+        subs = parsed.get("subscriptions")
+        if isinstance(subs, list):
+            return [item for item in subs if isinstance(item, dict)]
+        if parsed.get("session_id") or parsed.get("orchestrator_id"):
+            return [parsed]
+    return []
+
+
+def _write_hook_subscriptions(path: Path, subs: list[dict[str, Any]]) -> None:
+    if not subs:
+        path.unlink(missing_ok=True)
+        return
+    if len(subs) == 1 and subs[0].get("kind") != "orchestrator":
+        payload: Any = subs[0]
+    else:
+        payload = {"subscriptions": subs}
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_bytes(path, encoded, mode=0o600)
+
+
+def upsert_hook_subscription(
+    key: str, record: dict[str, Any], *, state_dir: Path | str | None = None
+) -> None:
+    """Add or update a single subscription under hook-roots/<key>.json without dropping siblings."""
+    clean_key = (key or "").strip()
+    if not clean_key or not _SAFE_REF_RE.fullmatch(clean_key):
+        return
+    roots = ensure_private_dir(hook_roots_dir(state_dir))
+    path = roots / f"{clean_key.replace('/', '_')}.json"
+    existing = _read_hook_subscriptions(path)
+    is_orch = record.get("kind") == "orchestrator"
+    updated: list[dict[str, Any]] = []
+    replaced = False
+    for item in existing:
+        if is_orch:
+            match = item.get("kind") == "orchestrator" and item.get("orchestrator_id") == record.get("orchestrator_id")
+        else:
+            match = (
+                item.get("kind") != "orchestrator"
+                and item.get("session_id") == record.get("session_id")
+                and item.get("project_root") == record.get("project_root")
+            )
+        if match:
+            updated.append(record)
+            replaced = True
+        else:
+            updated.append(item)
+    if not replaced:
+        updated.append(record)
+    _write_hook_subscriptions(path, updated)
+
+
+def remove_hook_subscription(
+    key: str,
+    *,
+    session_id: str | None = None,
+    orchestrator_id: str | None = None,
+    state_dir: Path | str | None = None,
+) -> None:
+    """Remove a matching subscription from hook-roots/<key>.json, unlinking when empty."""
+    clean_key = (key or "").strip()
+    if not clean_key or not _SAFE_REF_RE.fullmatch(clean_key):
+        return
+    roots = hook_roots_dir(state_dir)
+    if not roots.is_dir():
+        return
+    path = roots / f"{clean_key.replace('/', '_')}.json"
+    if not path.is_file():
+        return
+    existing = _read_hook_subscriptions(path)
+    kept: list[dict[str, Any]] = []
+    for item in existing:
+        if orchestrator_id and item.get("kind") == "orchestrator" and item.get("orchestrator_id") == orchestrator_id:
+            continue
+        if session_id and item.get("kind") != "orchestrator" and item.get("session_id") == session_id:
+            continue
+        kept.append(item)
+    _write_hook_subscriptions(path, kept)
+
+
+def _prune_stale_hook_root(roots: Path, old_ref: str | None, *, session_id: str | None = None) -> None:
     if old_ref and _SAFE_REF_RE.fullmatch(old_ref):
         safe_old = old_ref.replace("/", "_")
-        (roots / f"{safe_old}.json").unlink(missing_ok=True)
+        path = roots / f"{safe_old}.json"
+        if session_id is None:
+            path.unlink(missing_ok=True)
+            return
+        existing = _read_hook_subscriptions(path)
+        kept = [
+            item
+            for item in existing
+            if not (item.get("kind") != "orchestrator" and item.get("session_id") == session_id)
+        ]
+        _write_hook_subscriptions(path, kept)
 
 
 def register_session_hook(
@@ -213,7 +360,7 @@ def register_session_hook(
         effective_ref = str(ses["harness_session_ref"] or "").strip() or None
 
     assert session_id is not None
-    if eff_role == "planner":
+    if eff_role in {"planner", "orchestrator"}:
         # Bound once here (file I/O outside the transaction) so authority checks read exactly this file later.
         path = main_transcript(ses_harness, effective_ref) if effective_ref else None
         with store.write_tx() as conn:
@@ -234,15 +381,12 @@ def register_session_hook(
     }
     roots = ensure_private_dir(hook_roots_dir(state_dir))
     if old_ref and old_ref != effective_ref:
-        _prune_stale_hook_root(roots, old_ref)
+        _prune_stale_hook_root(roots, old_ref, session_id=session_id)
     encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    keys = [session_id]
-    if effective_ref:
-        keys.append(effective_ref)
-    for key in keys:
-        if _SAFE_REF_RE.fullmatch(key):
-            safe_name = key.replace("/", "_")
-            atomic_write_bytes(roots / f"{safe_name}.json", encoded, mode=0o600)
+    if _SAFE_REF_RE.fullmatch(session_id):
+        atomic_write_bytes(roots / f"{session_id.replace('/', '_')}.json", encoded, mode=0o600)
+    if effective_ref and effective_ref != session_id:
+        upsert_hook_subscription(effective_ref, record, state_dir=state_dir)
 
     return record
 
@@ -311,14 +455,54 @@ def event_is_actionable(
             payload_obj = {}
 
     if kind == "run":
-        r = conn.execute("SELECT status, repo_root FROM runs WHERE run_id = ?", (wid,)).fetchone()
+        r = conn.execute("SELECT status, repo_root, delegated FROM runs WHERE run_id = ?", (wid,)).fetchone()
         if r is None or r["status"] != "active":
             return False
+        is_delegated = int(r["delegated"] or 0) == 1
+        ses_role = str(ses["role"])
+        is_orch = ses_role == "orchestrator"
+        is_delegated_planner = is_delegated and ses_role == "planner"
         explicit_sid = payload_obj.get("session_id")
         if explicit_sid and str(explicit_sid) != str(ses["session_id"]):
             return False
         ms_id = ev.get("milestone_id")
-        if ses["role"] != "planner" and ses["milestone_id"] and ms_id and str(ses["milestone_id"]) != str(ms_id):
+        if ses_role not in {"planner", "orchestrator"} and ses["milestone_id"] and ms_id and str(ses["milestone_id"]) != str(ms_id):
+            return False
+        if ev_type == "run.created":
+            if is_orch:
+                return False
+            if is_delegated_planner:
+                has_ms = conn.execute("SELECT 1 FROM milestones WHERE run_id = ? LIMIT 1", (wid,)).fetchone()
+                return has_ms is None
+            return True
+        if is_delegated_planner and ev_type in {
+            "milestone.added",
+            "milestone.reassigned",
+            "contract.frozen_deferred",
+            "contract.drafted",
+            "contract.critiqued",
+            "finding.disputed",
+            "round.holding_for_user",
+            "round.blocked",
+            "milestone.escalated",
+            "round.approved",
+            "run.ready_to_finish",
+            "delivery.unconfirmed",
+            "builder.idle",
+        }:
+            return False
+        if is_orch and ev_type in {
+            "milestone.added",
+            "milestone.reassigned",
+            "contract.frozen_deferred",
+            "contract.frozen",
+            "contract.amended",
+            "round.submitted",
+            "round.changes_requested",
+            "contract.critique_required",
+            "contract.critique_overridden",
+            "milestone.handed_off",
+        }:
             return False
         if ms_id:
             m = conn.execute(
@@ -333,12 +517,16 @@ def event_is_actionable(
                 return False
             m_st = str(m["status"])
             if m_st == "approved":
-                if ses["role"] != "planner":
+                if ses_role not in {"planner", "orchestrator"}:
+                    return False
+                if is_delegated_planner:
                     return False
                 if ev_type == "round.approved":
                     return True
                 if ev_type == "question.answered":
                     return payload_obj.get("milestone_status") == "approved"
+                return False
+            if is_orch and ev_type == "question.answered":
                 return False
             if r["repo_root"]:
                 has_ready_baseline = m["baseline_tree"] is not None
@@ -347,7 +535,27 @@ def event_is_actionable(
                     str(m["depends_on_json"] or "[]") == "[]"
                 )
             if ev_type == "contract.drafted":
+                if is_orch:
+                    if m_st != "planning":
+                        return False
+                    ev_cid = payload_obj.get("contract_id")
+                    if ev_cid and m["active_contract_id"] and str(ev_cid) != str(m["active_contract_id"]):
+                        return False
+                    return True
                 return m_st == "draft"
+            if ev_type == "contract.critiqued":
+                if m_st != "critique":
+                    return False
+                ev_cid = payload_obj.get("contract_id")
+                if ev_cid and m["active_contract_id"] and str(ev_cid) != str(m["active_contract_id"]):
+                    return False
+                if m["active_contract_id"]:
+                    ctr_row = conn.execute(
+                        "SELECT status FROM contracts WHERE contract_id = ?", (m["active_contract_id"],)
+                    ).fetchone()
+                    if ctr_row is None or ctr_row["status"] != "critiqued":
+                        return False
+                return is_orch or (ses_role == "planner" and not is_delegated)
             if ev_type == "milestone.escalated":
                 return m_st == "escalated"
             if ev_type in {"round.holding_for_user", "round.blocked"}:
@@ -361,13 +569,13 @@ def event_is_actionable(
                 if payload_obj.get("contract_id") and m["active_contract_id"]:
                     if str(payload_obj["contract_id"]) != str(m["active_contract_id"]):
                         return False
-                if ses["role"] == "builder":
+                if ses_role == "builder":
                     return m_st in {"building", "changes_requested"} and has_ready_baseline
                 return m_st in {"building", "changes_requested"}
             if ev_type == "milestone.handed_off":
-                if ses["role"] == "reviewer":
+                if ses_role == "reviewer":
                     return m_st in {"submitted", "critique"}
-                if ses["role"] == "builder":
+                if ses_role == "builder":
                     return m_st in {"building", "changes_requested"} and has_ready_baseline
                 return False
             if ev_type == "round.changes_requested":
@@ -412,11 +620,21 @@ def event_is_actionable(
         if ev_type in {"discuss.created", "discuss.message_posted"} and c["floor_holder"] != ses["agent_name"]:
             return False
         if ev_type == "discuss.round_cap":
-            return ses["role"] == "planner"
+            if ses["role"] not in {"planner", "creator", "orchestrator"}:
+                return False
+            ev_creator = payload_obj.get("creator_session_id")
+            if ses["role"] == "creator" and ev_creator and str(ev_creator) != str(ses["session_id"]):
+                return False
+            return True
         return True
     if kind == "spawn":
         if ev.get("target_role") == "planner" or ev_type in {"spawn.worker_done", "spawn.batch_done"}:
-            return ses["role"] == "planner"
+            if ses["role"] not in {"planner", "creator", "orchestrator"}:
+                return False
+            ev_creator = payload_obj.get("creator_session_id")
+            if ses["role"] == "creator" and ev_creator and str(ev_creator) != str(ses["session_id"]):
+                return False
+            return True
         sp = conn.execute(
             "SELECT status, spawn_id FROM spawns WHERE session_id = ?", (ses["session_id"],)
         ).fetchone()
@@ -439,7 +657,7 @@ def _session_targets_event(
 ) -> bool:
     if t_role is None or t_role in eligible_targets:
         return True
-    if eff_kind == "run" and t_role == "human" and ses_row["role"] == "planner":
+    if eff_kind == "run" and t_role == "human" and ses_row["role"] in {"planner", "orchestrator"}:
         r = conn.execute("SELECT authority_mode FROM runs WHERE run_id = ?", (eff_id,)).fetchone()
         return r is not None and r["authority_mode"] == "planner-proxy"
     return False
@@ -485,7 +703,7 @@ def _has_unannounced_event(project_root: Path, session_id: str) -> bool:
             else:
                 clauses = ["event_id > ?", "workflow_kind = ?", "workflow_id = ?"]
                 params: list[Any] = [after_cursor, eff_kind, eff_id]
-                if eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] != "planner":
+                if eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] not in {"planner", "orchestrator"}:
                     clauses.append("milestone_id = ?")
                     params.append(str(ses_row["milestone_id"]))
                 ev_rows = conn.execute(
@@ -557,6 +775,7 @@ def resolve_hook_target(
     env_refs: list[str] = []
     for ek in (
         "DOCKET_SESSION_ID",
+        "DOCKET_ORCHESTRATOR_ID",
         "CLAUDE_CODE_SESSION_ID",
         "CODEX_THREAD_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
@@ -570,29 +789,66 @@ def resolve_hook_target(
 
     roots = hook_roots_dir(state_dir)
     if roots.is_dir():
+        active_hits: list[dict[str, Any]] = []
+        active_orch_ids: list[str] = []
+        seen_hits: set[tuple[str, str]] = set()
         for ref in ordered_refs:
             if not _SAFE_REF_RE.fullmatch(ref):
                 continue
             mapping = roots / f"{ref}.json"
             if not mapping.is_file():
                 continue
-            try:
-                rec = json.loads(mapping.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            p_root = Path(str(rec.get("project_root") or "")).resolve()
-            ses_id = str(rec.get("session_id") or "").strip()
-            rec_gen = rec.get("generation")
-            is_native_alias = ref != ses_id
-            if ses_id:
-                hit = _active_session_info(
-                    p_root,
-                    ses_id,
-                    expected_generation=int(rec_gen) if rec_gen is not None else None,
-                    expected_ref=ref if is_native_alias else None,
-                )
-                if hit is not None:
-                    return _finish_hit(hit)
+            for rec in _read_hook_subscriptions(mapping):
+                if rec.get("kind") == "orchestrator":
+                    oid = str(rec.get("orchestrator_id") or "").strip()
+                    if oid and oid not in active_orch_ids:
+                        from .orchestrator import OrchestratorHub
+
+                        hub = OrchestratorHub(state_dir=state_dir)
+                        orch = hub.get_orchestrator(oid)
+                        if orch is not None and orch["status"] == "active":
+                            active_orch_ids.append(oid)
+                            for proj_p, ses_id in hub._orchestrator_project_sessions(oid):
+                                hit = _active_session_info(proj_p, ses_id)
+                                if hit is not None:
+                                    hkey = (hit["project_root"], hit["session_id"])
+                                    if hkey not in seen_hits:
+                                        seen_hits.add(hkey)
+                                        active_hits.append(hit)
+                    continue
+                p_root = Path(str(rec.get("project_root") or "")).resolve()
+                ses_id = str(rec.get("session_id") or "").strip()
+                rec_gen = rec.get("generation")
+                is_native_alias = ref != ses_id
+                if ses_id:
+                    hit = _active_session_info(
+                        p_root,
+                        ses_id,
+                        expected_generation=int(rec_gen) if rec_gen is not None else None,
+                        expected_ref=ref if is_native_alias else None,
+                    )
+                    if hit is not None:
+                        hkey = (hit["project_root"], hit["session_id"])
+                        if hkey not in seen_hits:
+                            seen_hits.add(hkey)
+                            active_hits.append(hit)
+
+        for hit in active_hits:
+            if _has_unannounced_event(Path(hit["project_root"]), str(hit["session_id"])):
+                return {**hit, "stop_hook_active": True} if stop_active else hit
+        if not stop_active:
+            if active_orch_ids:
+                oid = active_orch_ids[0]
+                return {
+                    "project_root": "__orchestrator__",
+                    "session_id": oid,
+                    "workflow_kind": "orchestrator",
+                    "workflow_id": oid,
+                    "role": "orchestrator",
+                    "agent_name": "orchestrator",
+                }
+            if active_hits:
+                return active_hits[0]
 
     # Fallback: walk payload.cwd, workspacePaths[0], or cwd for local .docket/v2/state.db.
     start_path = Path(cwd).resolve()
@@ -611,20 +867,26 @@ def resolve_hook_target(
     store = DocketStore(project_root)
 
     with store.read_tx() as conn:
+        local_hits: list[dict[str, Any]] = []
         for ref in ordered_refs:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT session_id FROM sessions
                 WHERE (session_id = ? OR harness_session_ref = ?)
                   AND status NOT IN ('retired', 'closed')
-                ORDER BY updated_at DESC LIMIT 1
+                ORDER BY updated_at DESC
                 """,
                 (ref, ref),
-            ).fetchone()
-            if row is not None:
+            ).fetchall()
+            for row in rows:
                 hit = _active_session_info(project_root, str(row["session_id"]))
                 if hit is not None:
+                    local_hits.append(hit)
+        if local_hits:
+            for hit in local_hits:
+                if _has_unannounced_event(project_root, str(hit["session_id"])):
                     return _finish_hit(hit)
+            return _finish_hit(local_hits[0])
 
         env_role = str(env_map.get("DOCKET_ROLE") or "").strip()
         if env_role and not ordered_refs:
@@ -718,7 +980,7 @@ def watch_for_wake(
                     if eff_id is not None:
                         clauses.append("workflow_id = ?")
                         params.append(eff_id)
-                    if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] != "planner":
+                    if ses_row is not None and eff_kind == "run" and ses_row["milestone_id"] and ses_row["role"] not in {"planner", "orchestrator"}:
                         clauses.append("milestone_id = ?")
                         params.append(str(ses_row["milestone_id"]))
                     sql = (
@@ -929,7 +1191,7 @@ def ack_pickup(
         if store.bound_session is not None and str(store.bound_session["session_id"]) != session_id:
             bs_id = str(store.bound_session["session_id"])
             bs_row = conn.execute(
-                "SELECT role, workflow_kind, workflow_id, status FROM sessions WHERE session_id = ?",
+                "SELECT role, workflow_kind, workflow_id, status, pane_id FROM sessions WHERE session_id = ?",
                 (bs_id,),
             ).fetchone()
             allow_alias = False
@@ -946,6 +1208,16 @@ def ack_pickup(
                     "SELECT role_mode FROM runs WHERE run_id = ?", (bs_row["workflow_id"],)
                 ).fetchone()
                 allow_alias = r_row is not None and r_row["role_mode"] == "2-role"
+            if (
+                not allow_alias
+                and bs_row is not None
+                and bs_row["status"] not in {"retired", "closed"}
+                and ses["role"] == "creator"
+                and ses["workflow_kind"] in {"spawn", "discuss"}
+                and bs_row["pane_id"]
+                and ses["pane_id"] == bs_row["pane_id"]
+            ):
+                allow_alias = True
             if not allow_alias:
                 raise AuthError(
                     "SCOPE_MISMATCH",

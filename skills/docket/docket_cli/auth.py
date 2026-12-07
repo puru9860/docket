@@ -10,6 +10,7 @@ VALID_CALLERS: frozenset[str] = frozenset(
     {
         "human",
         "ui",
+        "orchestrator",
         "planner",
         "builder",
         "reviewer",
@@ -123,7 +124,7 @@ def authorize(
     if command in PROTECTED_COMMANDS:
         if caller in {"human", "ui"}:
             return
-        if caller == "planner":
+        if caller in {"planner", "orchestrator"}:
             if authority_mode != "planner-proxy":
                 raise AuthError(
                     "HUMAN_AUTHORITY_REQUIRED",
@@ -145,7 +146,7 @@ def authorize(
         )
 
     if command in _COLLAB_COMMANDS:
-        if caller in {"human", "ui", "planner", "builder", "reviewer", "participant", "spawn_worker"}:
+        if caller in {"human", "ui", "orchestrator", "planner", "builder", "reviewer", "participant", "spawn_worker"}:
             return
         raise AuthError(
             "FORBIDDEN_ROLE",
@@ -163,7 +164,7 @@ def authorize(
         )
 
     if command in _PLANNER_COMMANDS:
-        if caller in {"human", "ui", "planner"}:
+        if caller in {"human", "ui", "orchestrator", "planner"}:
             return
         raise AuthError(
             "FORBIDDEN_ROLE",
@@ -215,7 +216,7 @@ def resolve_and_authorize_bound_session(
     with store.read_tx() as conn:
         ses = conn.execute(
             """
-            SELECT role, status, workflow_kind, workflow_id, milestone_id, agent_name, generation
+            SELECT role, status, workflow_kind, workflow_id, milestone_id, agent_name, generation, pane_id
             FROM sessions WHERE session_id = ?
             """,
             (env_session_id,),
@@ -256,7 +257,7 @@ def resolve_and_authorize_bound_session(
                 ).fetchone()
                 alias_row = conn.execute(
                     """
-                    SELECT role, status, workflow_kind, workflow_id FROM sessions
+                    SELECT role, status, workflow_kind, workflow_id, pane_id FROM sessions
                     WHERE session_id = ?
                     """,
                     (target_ack_session,),
@@ -270,6 +271,16 @@ def resolve_and_authorize_bound_session(
                     and alias_row["role"] == "builder"
                     and alias_row["status"] not in {"retired", "closed"}
                 )
+                if (
+                    not allow_alias_ack
+                    and alias_row is not None
+                    and alias_row["role"] == "creator"
+                    and alias_row["workflow_kind"] in {"spawn", "discuss"}
+                    and alias_row["status"] not in {"retired", "closed"}
+                    and ses["pane_id"]
+                    and alias_row["pane_id"] == ses["pane_id"]
+                ):
+                    allow_alias_ack = True
             if not allow_alias_ack:
                 raise AuthError(
                     "SCOPE_MISMATCH",
@@ -294,6 +305,21 @@ def resolve_and_authorize_bound_session(
                 )
 
         if wf_kind == "run":
+            if bound_role == "planner":
+                run_del = conn.execute("SELECT delegated FROM runs WHERE run_id = ?", (wf_id,)).fetchone()
+                is_delegated_planner = run_del is not None and int(run_del["delegated"] or 0) == 1
+                is_protected_cli = (
+                    (cmd == "plan" and subcmd in {"freeze", "amend", "override-critique"})
+                    or cmd == "answer"
+                    or (cmd == "limitation" and subcmd in {"add", "retire"})
+                    or (cmd == "run" and subcmd == "cancel")
+                )
+                if is_delegated_planner and is_protected_cli:
+                    raise AuthError(
+                        "FORBIDDEN_ROLE",
+                        f"Delegated planner session {env_session_id!r} cannot execute human-protected command "
+                        f"'{cmd}{(' ' + subcmd) if subcmd else ''}'; route approval through the orchestrator or --caller human.",
+                    )
             if cmd in {"run", "milestone", "plan", "submit", "decide", "dispute", "answer"}:
                 if cmd == "run" and subcmd == "create":
                     raise AuthError(

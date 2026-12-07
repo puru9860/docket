@@ -687,14 +687,16 @@ class DocketEngine:
 
     @staticmethod
     def _planner_binding(conn: sqlite3.Connection, run_id: str) -> tuple[Any, ...] | None:
+        run_row = conn.execute("SELECT delegated FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        target_role = "orchestrator" if (run_row is not None and int(run_row["delegated"] or 0) == 1) else "planner"
         row = conn.execute(
             """
             SELECT session_id, generation, harness, harness_session_ref, transcript_path FROM sessions
-            WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+            WHERE workflow_kind = 'run' AND workflow_id = ? AND role = ?
               AND status IN ('pending', 'active', 'idle')
             ORDER BY created_at DESC LIMIT 1
             """,
-            (run_id,),
+            (run_id, target_role),
         ).fetchone()
         return tuple(row) if row is not None else None
 
@@ -1110,12 +1112,29 @@ class DocketEngine:
         planner_model: str | None = None,
         reviewer_harness: str | None = None,
         reviewer_model: str | None = None,
+        delegated: bool = False,
+        orchestrator_id: str | None = None,
+        orchestrator_pane_id: str | None = None,
+        orchestrator_harness: str | None = None,
+        orchestrator_session_ref: str | None = None,
+        orchestrator_transcript_path: str | None = None,
         config: dict[str, Any] | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         authorize(caller, "run.create", authority_mode=authority_mode, role_mode=role_mode)
         if not (title or "").strip() or not (goal or "").strip():
             raise ValidationError("INVALID_RUN", "Run title and goal must be non-empty.")
+        clean_ph = (planner_harness or "").strip() or None
+        if delegated and not clean_ph:
+            raise ValidationError(
+                "INVALID_RUN",
+                "Delegated runs require --planner-harness (e.g. claude or codex) so Docket can launch the planner pane.",
+            )
+        clean_orch_id = (orchestrator_id or "").strip() or None
+        clean_orch_pane = (orchestrator_pane_id or "").strip() or None
+        clean_orch_harness = (orchestrator_harness or "").strip() or None
+        clean_orch_ref = (orchestrator_session_ref or "").strip() or None
+        clean_orch_transcript = (orchestrator_transcript_path or "").strip() or None
 
         payload = {
             "title": title.strip(),
@@ -1123,10 +1142,13 @@ class DocketEngine:
             "role_mode": role_mode,
             "authority_mode": authority_mode,
             "repo_root": repo_root,
-            "planner_harness": planner_harness,
+            "planner_harness": clean_ph,
             "planner_model": planner_model,
             "reviewer_harness": reviewer_harness,
             "reviewer_model": reviewer_model,
+            "delegated": bool(delegated),
+            "orchestrator_id": clean_orch_id,
+            "orchestrator_pane_id": clean_orch_pane,
             "config": config or {},
         }
 
@@ -1138,8 +1160,9 @@ class DocketEngine:
                 INSERT INTO runs (
                     run_id, title, goal, role_mode, authority_mode, status, repo_root,
                     planner_harness, planner_model, reviewer_harness, reviewer_model,
+                    delegated, orchestrator_id, orchestrator_pane_id,
                     revision, config_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1148,24 +1171,79 @@ class DocketEngine:
                     role_mode,
                     authority_mode,
                     repo_root,
-                    planner_harness,
+                    clean_ph,
                     planner_model,
                     reviewer_harness,
                     reviewer_model,
+                    1 if delegated else 0,
+                    clean_orch_id,
+                    clean_orch_pane,
                     canonical_json(config or {}),
                     now,
                     now,
                 ),
             )
+            planner_sid: str | None = None
+            orch_sid: str | None = None
+            if delegated:
+                planner_sid = new_id("ses")
+                planner_hname = self._make_herdr_name("planner", planner_sid)
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, workflow_kind, workflow_id, milestone_id, role,
+                        agent_name, herdr_name, harness, model, pane_id,
+                        generation, status, created_at, updated_at
+                    ) VALUES (?, 'run', ?, NULL, 'planner', 'planner', ?, ?, ?, NULL, 1, 'pending', ?, ?)
+                    """,
+                    (
+                        planner_sid,
+                        run_id,
+                        planner_hname,
+                        clean_ph,
+                        planner_model,
+                        now,
+                        now,
+                    ),
+                )
+                if clean_orch_pane or clean_orch_ref or clean_orch_id:
+                    orch_sid = new_id("ses")
+                    orch_hname = self._make_herdr_name("orchestrator", orch_sid)
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            session_id, workflow_kind, workflow_id, milestone_id, role,
+                            agent_name, herdr_name, harness, model, pane_id,
+                            harness_session_ref, transcript_path,
+                            generation, status, created_at, updated_at
+                        ) VALUES (?, 'run', ?, NULL, 'orchestrator', 'orchestrator', ?, ?, NULL, ?, ?, ?, 1, 'active', ?, ?)
+                        """,
+                        (
+                            orch_sid,
+                            run_id,
+                            orch_hname,
+                            clean_orch_harness,
+                            clean_orch_pane,
+                            clean_orch_ref,
+                            clean_orch_transcript,
+                            now,
+                            now,
+                        ),
+                    )
+            ev_payload: dict[str, Any] = {"role_mode": role_mode, "authority_mode": authority_mode}
+            if delegated:
+                ev_payload["delegated"] = True
+                if planner_sid:
+                    ev_payload["session_id"] = planner_sid
             event_id = self.store.emit_event(
                 conn,
                 "run",
                 run_id,
                 "run.created",
                 target_role="planner",
-                payload={"role_mode": role_mode, "authority_mode": authority_mode},
+                payload=ev_payload,
             )
-            return {
+            out: dict[str, Any] = {
                 "run_id": run_id,
                 "status": "active",
                 "role_mode": role_mode,
@@ -1173,6 +1251,12 @@ class DocketEngine:
                 "revision": 1,
                 "event_id": event_id,
             }
+            if delegated:
+                out["delegated"] = True
+                out["planner_session_id"] = planner_sid
+                out["orchestrator_session_id"] = orch_sid
+                out["orchestrator_id"] = clean_orch_id
+            return out
 
         return self.store.run_idempotent(request_id, "run.create", caller, payload, op)
 
@@ -1486,6 +1570,7 @@ class DocketEngine:
             }
             if critique_pending and crit_sid:
                 ev_payload["session_id"] = crit_sid
+            self._auto_ack_deliveries(conn, "run", run_id, milestone_id=None, role_or_agent="planner")
             event_id = self.store.emit_event(
                 conn,
                 "run",
@@ -1751,7 +1836,7 @@ class DocketEngine:
                 self._baseline_source(conn, run_id, ms_row_r["depends_on_json"]) if repo_root and deps_ready else None
             )
             human_after: str | None = None
-            if answers and caller == "planner" and run_row_r["authority_mode"] == "planner-proxy":
+            if answers and caller in {"planner", "orchestrator"} and run_row_r["authority_mode"] == "planner-proxy":
                 created = [
                     conn.execute(
                         "SELECT created_at FROM questions WHERE run_id = ? AND milestone_id = ? AND code = ? AND status = 'open'",
@@ -1842,6 +1927,7 @@ class DocketEngine:
                     "HUMAN_INPUT_UNVERIFIED",
                     "The planner session changed after the user's reply was verified; re-run the freeze.",
                 )
+            self._auto_ack_deliveries(conn, "run", run_id, milestone_id=None, role_or_agent="orchestrator")
             for q_code, val in (answers or {}).items():
                 q_row = conn.execute(
                     "SELECT * FROM questions WHERE run_id = ? AND milestone_id = ? AND code = ?",
@@ -3543,7 +3629,7 @@ class DocketEngine:
                     (run_id, question_code),
                 ).fetchone()
                 needs_human = (
-                    caller == "planner"
+                    caller in {"planner", "orchestrator"}
                     and run_r["authority_mode"] == "planner-proxy"
                     and q_r is not None
                     and q_r["status"] == "open"
@@ -3572,7 +3658,7 @@ class DocketEngine:
             if q_row["status"] != "open":
                 raise ConflictError("QUESTION_CLOSED", f"Question {question_code!r} is {q_row['status']!r}.")
             if (
-                caller == "planner"
+                caller in {"planner", "orchestrator"}
                 and run_row["authority_mode"] == "planner-proxy"
                 and q_row["kind"] in HUMAN_ONLY_QUESTION_KINDS
                 and verified != (str(q_row["question_id"]), self._planner_binding(conn, run_id))
@@ -3591,6 +3677,7 @@ class DocketEngine:
                 )
 
             now = utc_now()
+            self._auto_ack_deliveries(conn, "run", run_id, milestone_id=None, role_or_agent="orchestrator")
             conn.execute(
                 """
                 UPDATE questions
@@ -5092,6 +5179,9 @@ class DocketEngine:
                         "goal": r["goal"],
                         "role_mode": r["role_mode"],
                         "authority_mode": r["authority_mode"],
+                        "delegated": bool(r["delegated"]),
+                        "orchestrator_id": r["orchestrator_id"],
+                        "orchestrator_pane_id": r["orchestrator_pane_id"],
                         "status": r["status"],
                         "revision": int(r["revision"]),
                         "integration": json.loads(r["integration_json"]) if r["integration_json"] else None,

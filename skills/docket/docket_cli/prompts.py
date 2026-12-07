@@ -411,13 +411,13 @@ def render_critique_prompt(
 
 def get_help_text(topic: str) -> str:
     clean = (topic or "").strip().lower()
-    if clean in {"planner", "builder", "reviewer"}:
+    if clean in {"orchestrator", "planner", "builder", "reviewer"}:
         path = REFERENCES_DIR / f"{clean}.md"
         if path.is_file():
             return path.read_text(encoding="utf-8")
     if clean in _EXTRA_HELP:
         return _EXTRA_HELP[clean]
-    available = ["planner", "builder", "reviewer", *sorted(_EXTRA_HELP)]
+    available = ["orchestrator", "planner", "builder", "reviewer", *sorted(_EXTRA_HELP)]
     raise NotFoundError(
         "HELP_TOPIC_NOT_FOUND",
         f"Unknown help topic {topic!r}. Available: {', '.join(available)}.",
