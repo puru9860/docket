@@ -16,6 +16,7 @@ BIN_DOCKET = SKILL_DIR / "bin" / "docket"
 if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
+from _gate_support import open_keys
 from docket_cli.engine import DocketEngine, evaluate_critique_triggers
 from docket_cli.errors import AuthError, ConflictError, ValidationError
 from docket_cli.storage import DocketStore
@@ -47,6 +48,8 @@ def _default_criteria(supersedes: str | None = None, kind: str = "feature") -> l
         "description": "Typed run lifecycle transitions cleanly",
         "boundary_check": "Persisted snapshot read-back",
     }
+    if kind == "fix":
+        crit.update({"check_cmd": "true", "fail_signature": "SIG"})
     if supersedes:
         crit["supersedes_limitation_id"] = supersedes
     return [crit]
@@ -187,9 +190,9 @@ class Phase1EngineTests(unittest.TestCase):
             self.engine.freeze_contract("planner", rid, "M01", user_instruction="Freeze now")
         self.assertEqual(ctx_open.exception.code, "OPEN_QUESTIONS")
 
-        self.engine.answer_question("planner", rid, "Q1", choice="5s", user_instruction="Use 5s")
+        self.engine.answer_question("human", rid, "Q1", choice="5s", user_instruction="Use 5s")
         frz = self.engine.freeze_contract(
-            "planner",
+            "human",
             rid,
             "M01",
             user_instruction="Approve defaults",
@@ -259,7 +262,7 @@ class Phase1EngineTests(unittest.TestCase):
                 probe_note="Observed hook",
                 findings=[
                     {
-                        "bucket": "in_scope_defect",
+                        "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                         "criterion_id": "A1",
                         "title": "Stop hook issue",
                         "observation": "Codex hook exited early during idle",
@@ -280,7 +283,7 @@ class Phase1EngineTests(unittest.TestCase):
             findings=[
                 {
                     "code": "F1",
-                    "bucket": "in_scope_defect",
+                    "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                     "criterion_id": "A1",
                     "title": "Pre-existing typo",
                     "observation": "Already failed on baseline",
@@ -315,7 +318,7 @@ class Phase1EngineTests(unittest.TestCase):
             findings=[
                 {
                     "code": "F1",
-                    "bucket": "in_scope_defect",
+                    "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                     "criterion_id": "A1",
                     "title": "Fix failed",
                     "observation": "Public entry still raises",
@@ -354,7 +357,7 @@ class Phase1EngineTests(unittest.TestCase):
         defect = [
             {
                 "code": "F1",
-                "bucket": "in_scope_defect",
+                "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                 "criterion_id": "A1",
                 "title": "Bug",
                 "observation": "Broken output",
@@ -376,7 +379,7 @@ class Phase1EngineTests(unittest.TestCase):
         # Correction 2 -> dispute -> retire_limitation
         self.engine.submit_round("planner", rid, "M03", summary="R2")
         self.engine.decide_round(
-            "reviewer", rid, "M03", verdict="changes_requested", summary="Bad 2", probe_note="Probe 2", findings=defect
+            "reviewer", rid, "M03", verdict="changes_requested", summary="Bad 2", probe_note="Probe 2", findings=[{**defect[0], "carries": "K1"}]
         )
         q_ret = self.engine.dispute_finding("planner", rid, "M03", "F1", limitation_id="L1")["question_code"]
         ans_ret = self.engine.answer_question(
@@ -388,7 +391,7 @@ class Phase1EngineTests(unittest.TestCase):
         # Correction 3 -> exceeds max_correction_rounds (2) -> escalates!
         self.engine.submit_round("planner", rid, "M03", summary="R3")
         dec_esc = self.engine.decide_round(
-            "reviewer", rid, "M03", verdict="changes_requested", summary="Bad 3", probe_note="Probe 3", findings=defect
+            "reviewer", rid, "M03", verdict="changes_requested", summary="Bad 3", probe_note="Probe 3", findings=[{**defect[0], "carries": "K1"}]
         )
         self.assertEqual(dec_esc["verdict"], "escalated")
         self.assertEqual(dec_esc["milestone_status"], "escalated")
@@ -396,7 +399,7 @@ class Phase1EngineTests(unittest.TestCase):
 
         # Grant extra round -> back to changes_requested
         ans_grant = self.engine.answer_question(
-            "planner", rid, cap_q, choice="grant_round", user_instruction="One more try"
+            "human", rid, cap_q, choice="grant_round", user_instruction="One more try"
         )
         self.assertEqual(ans_grant["milestone_status"], "changes_requested")
 
@@ -519,7 +522,7 @@ class Phase1EngineTests(unittest.TestCase):
             findings=[
                 {
                     "code": "F1",
-                    "bucket": "in_scope_defect",
+                    "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                     "criterion_id": "A1",
                     "title": "Quirk remains",
                     "observation": "Hit quirk at boundary",
@@ -536,6 +539,7 @@ class Phase1EngineTests(unittest.TestCase):
             summary="Approved",
             probe_note="Verified",
             evidence_sha256=sub2["evidence_sha256"],
+            resolved_keys=open_keys(self.engine, rid, "M01"),
         )
 
         # Now M02 dependency barrier clears cleanly

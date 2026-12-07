@@ -159,6 +159,8 @@ class Phase2EvidenceTests(unittest.TestCase):
                     "kind": "fix",
                     "description": "divide(1, 0) returns None cleanly",
                     "boundary_check": "python3 -c 'import app; assert app.divide(1, 0) is None'",
+                    "check_cmd": "python3 -c 'import app; assert app.divide(1, 0) is None'",
+                    "fail_signature": "ZeroDivisionError|AssertionError",
                 }
             ],
             boundary_rows=_clear_rows("app.py"),
@@ -176,7 +178,7 @@ class Phase2EvidenceTests(unittest.TestCase):
                 rid,
                 "M01",
                 summary="Broken submit",
-                capture_git=True,
+                capture_git=True, empty_delta_note="unchanged legacy fixture",
                 run_verify=True,
             )
         self.assertEqual(ctx_vfail.exception.code, "VERIFY_GATE_FAILED")
@@ -212,14 +214,14 @@ class Phase2EvidenceTests(unittest.TestCase):
                 rid,
                 "M01",
                 summary="Try overriding frozen check",
-                capture_git=True,
+                capture_git=True, empty_delta_note="unchanged legacy fixture",
                 run_verify=True,
                 fix_check_cmds={"A1": "python3 -c 'import nonexistent_mod_xyz'"},
             )
         self.assertEqual(ctx_override.exception.code, "FIX_CMD_OVERRIDE_FORBIDDEN")
 
         # When the frozen fix criterion itself hits ImportError on baseline, submit fails closed with FIX_GATE_FAILED
-        self.engine.add_milestone("planner", rid, code="M02", title="NA freeze gate")
+        self.engine.add_milestone("planner", rid, code="M02", title="NA freeze gate", depends_on=[])
         self.engine.draft_contract(
             "planner",
             rid,
@@ -231,6 +233,8 @@ class Phase2EvidenceTests(unittest.TestCase):
                     "kind": "fix",
                     "description": "Imports nonexistent_mod_xyz",
                     "boundary_check": "python3 -c 'import nonexistent_mod_xyz'",
+                    "check_cmd": "python3 -c 'import nonexistent_mod_xyz'",
+                    "fail_signature": "AssertionError",
                 }
             ],
             boundary_rows=_clear_rows("app.py"),
@@ -243,7 +247,7 @@ class Phase2EvidenceTests(unittest.TestCase):
                 rid,
                 "M02",
                 summary="Try NA gate on frozen criterion",
-                capture_git=True,
+                capture_git=True, empty_delta_note="unchanged legacy fixture",
                 run_verify=True,
             )
         self.assertEqual(ctx_fix_na.exception.code, "FIX_GATE_FAILED")

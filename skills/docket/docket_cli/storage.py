@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS runs (
     reviewer_model TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     config_json TEXT NOT NULL DEFAULT '{}',
+    integration_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     finished_at TEXT
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS milestones (
     frozen_contract_id TEXT,
     baseline_tree TEXT,
     baseline_ref_json TEXT,
+    baseline_verify_json TEXT,
     current_round INTEGER NOT NULL DEFAULT 0,
     correction_rounds INTEGER NOT NULL DEFAULT 0,
     max_correction_rounds INTEGER NOT NULL DEFAULT 2 CHECK (max_correction_rounds >= 0),
@@ -128,6 +130,9 @@ CREATE TABLE IF NOT EXISTS contracts (
     frozen_at TEXT,
     is_post_freeze_amendment INTEGER NOT NULL DEFAULT 0 CHECK (is_post_freeze_amendment IN (0, 1)),
     amendment_reason TEXT,
+    expects_edits INTEGER NOT NULL DEFAULT 1 CHECK (expects_edits IN (0, 1)),
+    critique_scope_json TEXT,
+    non_goals_json TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (milestone_id, version)
 );
@@ -140,6 +145,7 @@ CREATE TABLE IF NOT EXISTS criteria (
     description TEXT NOT NULL,
     boundary_check TEXT NOT NULL,
     check_cmd TEXT,
+    check_spec_json TEXT,
     supersedes_limitation_id TEXT,
     UNIQUE (contract_id, criterion_id)
 );
@@ -182,6 +188,8 @@ CREATE TABLE IF NOT EXISTS rounds (
     changed_paths_json TEXT NOT NULL DEFAULT '[]',
     verify_status TEXT NOT NULL CHECK (verify_status IN ('not_run', 'passed', 'failed', 'skipped')),
     verify_log_blob_sha256 TEXT,
+    verify_results_sha256 TEXT,
+    empty_delta_note TEXT,
     fix_gate_json TEXT,
     evidence_sha256 TEXT NOT NULL,
     verdict TEXT CHECK (
@@ -213,6 +221,9 @@ CREATE TABLE IF NOT EXISTS findings (
     resolution_note TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    finding_key TEXT,
+    scenario TEXT,
+    impact TEXT,
     UNIQUE (round_id, code)
 );
 
@@ -257,6 +268,8 @@ CREATE TABLE IF NOT EXISTS questions (
     answer_choice TEXT,
     answer_note TEXT,
     answered_by TEXT,
+    question_key TEXT,
+    origin TEXT,
     answered_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (run_id, code)
@@ -313,6 +326,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     model TEXT,
     pane_id TEXT,
     harness_session_ref TEXT,
+    transcript_path TEXT,
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
     last_seen_event_id INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'idle', 'retired', 'closed')),
@@ -369,6 +383,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'started', 'picked_up', 'failed')),
     attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
     last_nudge_at TEXT,
+    unconfirmed_alerted_at TEXT,
     error_text TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -396,6 +411,34 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_session_status ON deliveries(session_i
 CREATE INDEX IF NOT EXISTS idx_events_workflow_cursor ON events(workflow_kind, workflow_id, event_id);
 """
 
+
+
+# Columns added after a table's first release; the open-time check and the migration both read this list.
+ADDITIVE_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("criteria", "check_cmd", "TEXT"),
+    ("criteria", "check_spec_json", "TEXT"),
+    ("milestones", "baseline_verify_json", "TEXT"),
+    ("rounds", "verify_results_sha256", "TEXT"),
+    ("rounds", "empty_delta_note", "TEXT"),
+    ("contracts", "expects_edits", "INTEGER NOT NULL DEFAULT 1"),
+    ("runs", "integration_json", "TEXT"),
+    ("questions", "round_id", "TEXT REFERENCES rounds(round_id)"),
+    ("questions", "source_revision", "INTEGER"),
+    ("sessions", "herdr_name", "TEXT"),
+    ("sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("spawns", "seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("deliveries", "last_nudge_at", "TEXT"),
+    ("conversations", "creator_session_id", "TEXT"),
+    ("findings", "finding_key", "TEXT"),
+    ("findings", "scenario", "TEXT"),
+    ("findings", "impact", "TEXT"),
+    ("sessions", "transcript_path", "TEXT"),
+    ("questions", "question_key", "TEXT"),
+    ("questions", "origin", "TEXT"),
+    ("contracts", "critique_scope_json", "TEXT"),
+    ("deliveries", "unconfirmed_alerted_at", "TEXT"),
+    ("contracts", "non_goals_json", "TEXT"),
+)
 
 class DocketStore:
     """Single-writer SQLite WAL store with fsynced content-addressed blobs."""
@@ -487,14 +530,8 @@ class DocketStore:
                         details={"found": row["value"], "expected": str(expected_int)},
                     )
 
-        self._ensure_column(conn, "criteria", "check_cmd", "TEXT")
-        self._ensure_column(conn, "questions", "round_id", "TEXT REFERENCES rounds(round_id)")
-        self._ensure_column(conn, "questions", "source_revision", "INTEGER")
-        self._ensure_column(conn, "sessions", "herdr_name", "TEXT")
-        self._ensure_column(conn, "sessions", "last_seen_event_id", "INTEGER NOT NULL DEFAULT 0")
-        self._ensure_column(conn, "spawns", "seq", "INTEGER NOT NULL DEFAULT 0")
-        self._ensure_column(conn, "deliveries", "last_nudge_at", "TEXT")
-        self._ensure_column(conn, "conversations", "creator_session_id", "TEXT")
+        for table, column, ddl_type in ADDITIVE_COLUMNS:
+            self._ensure_column(conn, table, column, ddl_type)
 
         conn.execute(
             """
@@ -642,7 +679,10 @@ class DocketStore:
                 prov_row = conn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'question_round_provenance_v1'"
                 ).fetchone()
-                conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+                missing_columns = any(
+                    column not in {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+                    for table, column, _ in ADDITIVE_COLUMNS
+                )
                 needs_findings_rebuild = f_tbl_row is not None and "'waived'" not in str(f_tbl_row["sql"] or "")
                 needs_migrate = (
                     found_ver < SCHEMA_VERSION
@@ -650,7 +690,7 @@ class DocketStore:
                     or needs_findings_rebuild
                     or prov_row is None
                     or prov_row["value"] != "1"
-                    or "creator_session_id" not in conv_cols
+                    or missing_columns
                 )
             finally:
                 if conn.in_transaction:

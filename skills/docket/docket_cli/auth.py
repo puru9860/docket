@@ -34,6 +34,7 @@ PROTECTED_COMMANDS: frozenset[str] = frozenset(
         "limitation.retire",
         "milestone.override_critique",
         "run.cancel",
+        "run.finish_override",
     }
 )
 
@@ -45,6 +46,7 @@ _PLANNER_COMMANDS: frozenset[str] = frozenset(
         "milestone.reassign",
         "milestone.handoff",
         "run.finish",
+        "run.integrate",
     }
 )
 
@@ -90,6 +92,7 @@ def authorize(
     authority_mode: str = "planner-proxy",
     role_mode: str = "2-role",
     user_instruction: str | None = None,
+    mechanical: bool = False,
 ) -> None:
     """Validate caller authority for command, failing closed on any violation."""
     if caller not in VALID_CALLERS:
@@ -127,7 +130,8 @@ def authorize(
                     f"Command {command!r} requires human or ui caller under authority_mode={authority_mode!r}.",
                     details={"caller": caller, "command": command, "authority_mode": authority_mode},
                 )
-            if not (user_instruction or "").strip():
+            # The one mechanical exception: a timeout-only amendment within the frozen max_timeout_s caps.
+            if not (user_instruction or "").strip() and not (mechanical and command == "contract.amend"):
                 raise AuthError(
                     "USER_INSTRUCTION_REQUIRED",
                     f"Command {command!r} via planner-proxy requires a non-empty user_instruction.",

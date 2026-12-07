@@ -192,7 +192,7 @@ class Phase3QualityTests(unittest.TestCase):
             findings=[
                 {
                     "code": "F1",
-                    "bucket": "in_scope_defect",
+                    "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                     "criterion_id": "A1",
                     "title": "UNIQUE_MARKER_F1",
                     "observation": "Exact size exceeded edge threshold",

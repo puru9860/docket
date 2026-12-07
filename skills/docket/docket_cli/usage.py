@@ -790,3 +790,104 @@ def sync_skill(
 def cleanup_run_artifacts(store: DocketStore, run_id: str) -> dict[str, Any]:
     """Remove temporary --checkout exports and run-scoped work directory for run_id."""
     return cleanup_run_workdirs(store.data_root, run_id)
+
+
+# Docket renders these prompts into the planner pane; they arrive as user messages but never carry human authority.
+_DOCKET_PROMPT_PREFIXES: tuple[str, ...] = (
+    "# Docket Event",
+    "# Correction Delta",
+    "# Builder Task",
+    "# Review",
+    "# Pre-Code Critique",
+)
+
+
+def _is_docket_prompt(text: str) -> bool:
+    body = re.sub(r"^\s*<pasted_content[^>]*>", "", text).lstrip()
+    return body.startswith(_DOCKET_PROMPT_PREFIXES)
+
+
+def _block_texts(content: Any) -> list[str]:
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    return []
+
+
+def _ask_answers(rec: dict[str, Any]) -> list[str]:
+    """The human's selected answers and notes from a Claude AskUserQuestion result (never the question text)."""
+    result = rec.get("toolUseResult")
+    answers = result.get("answers") if isinstance(result, dict) else None
+    annotations = result.get("annotations") if isinstance(result, dict) else None
+    if not isinstance(answers, dict) or not isinstance(annotations, (dict, type(None))):
+        return []
+    texts = [v for v in answers.values() if isinstance(v, str)]
+    for note in (annotations or {}).values():
+        if isinstance(note, dict) and isinstance(note.get("notes"), str):
+            texts.append(note["notes"])
+    return texts
+
+
+def human_inputs(harness: str, path: Path | str) -> list[tuple[float, str]] | None:
+    """Human-input messages (timestamp, text) of a Claude main transcript; None when unreadable or unrecognized.
+
+    Only Claude records typed input apart from harness-injected text. Codex logs its own envelopes (shell
+    output, internal context) as user input_text, so Codex, agy and OpenCode planners fail closed here.
+    """
+    if (harness or "").strip().lower() != "claude":
+        return None
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    recognized = False
+    ask_ids: set[str] = set()
+    out: list[tuple[float, str]] = []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue  # a partial trailing record while the harness is still writing
+        if not isinstance(rec, dict):
+            continue
+        ts = _parse_ts(rec.get("timestamp"))
+        msg = rec.get("message")
+        if rec.get("type") not in {"user", "assistant"} or not isinstance(msg, dict):
+            continue
+        recognized = True
+        if rec.get("isSidechain") or rec.get("isMeta"):
+            continue
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if rec["type"] == "assistant":
+            ask_ids.update(
+                str(b.get("id")) for b in blocks if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion"
+            )
+            continue
+        if any(b.get("type") == "tool_result" and str(b.get("tool_use_id")) in ask_ids and not b.get("is_error")
+               for b in blocks):
+            texts = _ask_answers(rec)
+        else:
+            texts = ["\n".join(_block_texts(content))]
+        if ts is None:
+            continue
+        # Judged per logical message: a Docket-rendered prompt never contributes any of its blocks.
+        out.extend((ts, t) for t in texts if t.strip() and not _is_docket_prompt(t))
+    return out if recognized else None
+
+
+def verify_human_instruction(harness: str, path: Path | str, instruction: str, after: str) -> bool:
+    """True when instruction appears verbatim in a human message stamped strictly after the `after` second."""
+    norm = " ".join((instruction or "").split())
+    cutoff = _parse_ts(after)
+    inputs = human_inputs(harness, path)
+    if not norm or cutoff is None or inputs is None:
+        return False
+    return any(int(ts) > int(cutoff) and norm in " ".join(text.split()) for ts, text in inputs)
+
+
+def main_transcript(harness: str, session_ref: str) -> Path | None:
+    """The single main transcript file a planner's human input is read from (never subagent files)."""
+    files = discover_session_transcripts(harness, session_ref)
+    return files[0] if files and (harness or "").strip().lower() == "claude" else None

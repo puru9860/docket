@@ -19,6 +19,7 @@ from .common import atomic_write_bytes, ensure_private_dir, new_id, utc_now
 from .errors import AuthError, ConflictError, NotFoundError
 from .feedback import resolve_state_dir
 from .storage import DocketStore
+from .usage import main_transcript
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "hooks"
 _DOCKET_BIN = Path(__file__).resolve().parent.parent / "bin" / "docket"
@@ -130,6 +131,8 @@ def register_session_hook(
             run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if run_row is None:
                 raise NotFoundError("RUN_NOT_FOUND", f"Run {run_id!r} not found.")
+            if run_row["status"] != "active":
+                raise ConflictError("RUN_NOT_ACTIVE", f"Run {run_id!r} is {run_row['status']!r}; no planner can register.")
             ms_id: str | None = None
             if milestone_ref:
                 ms = conn.execute(
@@ -204,11 +207,20 @@ def register_session_hook(
             )
         kind, wid, _, _ = _session_workflow(conn, ses)
         eff_role = str(ses["role"])
+        ses_harness = str(ses["harness"] or "")
         agent_name = str(ses["agent_name"])
         ses_gen = int(ses["generation"])
         effective_ref = str(ses["harness_session_ref"] or "").strip() or None
 
     assert session_id is not None
+    if eff_role == "planner":
+        # Bound once here (file I/O outside the transaction) so authority checks read exactly this file later.
+        path = main_transcript(ses_harness, effective_ref) if effective_ref else None
+        with store.write_tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET transcript_path = ? WHERE session_id = ? AND COALESCE(harness_session_ref, '') = ?",
+                (str(path) if path else None, session_id, effective_ref or ""),
+            )
     record = {
         "project_root": str(store.project_root),
         "session_id": session_id,
@@ -650,6 +662,7 @@ def watch_for_wake(
     """Wait up to timeout for an active, unpicked matching event; exit 3 on wake, 0 otherwise."""
     deadline = time.monotonic() + max(0.0, float(timeout))
     cursor = int(after_event_id)
+    cap = int(store.get_meta("delivery_attempt_cap") or DELIVERY_ATTEMPT_CAP)
 
     while True:
         with store.read_tx() as conn:
@@ -730,7 +743,7 @@ def watch_for_wake(
                             continue
                         dlv = conn.execute(
                             """
-                            SELECT delivery_id, status, method FROM deliveries
+                            SELECT delivery_id, status, method, attempt FROM deliveries
                             WHERE event_id = ? AND session_id = ? AND generation = ?
                             ORDER BY created_at DESC LIMIT 1
                             """,
@@ -738,6 +751,9 @@ def watch_for_wake(
                         ).fetchone()
                         if dlv is not None:
                             d_st = str(dlv["status"])
+                            # An exhausted delivery can never be claimed, so it must not mask newer work.
+                            if d_st != "picked_up" and int(dlv["attempt"]) >= cap:
+                                continue
                             d_meth = str(dlv["method"] or "")
                             if d_st in {"started", "picked_up"}:
                                 continue
@@ -822,15 +838,17 @@ def watch_for_wake(
                                     WHEN status = 'sent' AND method = 'herdr_fallback' THEN 'herdr_fallback+stop'
                                     ELSE 'stop_hook'
                                 END,
+                                attempt = attempt + 1,
+                                last_nudge_at = ?,
                                 updated_at = ?
-                            WHERE delivery_id = ?
+                            WHERE delivery_id = ? AND attempt < ?
                               AND (
                                   status = 'failed'
                                   OR (status = 'pending' AND method = 'launch_pending')
                                   OR (status = 'sent' AND method IN ('herdr_prompt', 'herdr_fallback'))
                               )
                             """,
-                            (now, dlv_id),
+                            (now, now, dlv_id, cap),
                         )
                         claimed_wake = upd_cur.rowcount > 0
             if not claimed_wake:
@@ -863,28 +881,41 @@ def watch_for_wake(
         time.sleep(max(0.01, float(poll_interval)))
 
 
+# Fallback when no conductor has published its max_nudge_attempts; a Stop-hook re-announce spends one attempt.
+DELIVERY_ATTEMPT_CAP = 3
+
+
 def ack_pickup(
     store: DocketStore,
     *,
-    delivery_id: str,
+    delivery_id: str | None = None,
     session_id: str,
     generation: int,
+    event_id: int | None = None,
     caller: str = "builder",
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Acknowledge event pickup strictly bound to session_id and generation."""
-    payload = {
+    """Acknowledge event pickup strictly bound to session_id and generation (by delivery or by event)."""
+    if not delivery_id and event_id is None:
+        raise NotFoundError("DELIVERY_NOT_FOUND", "ack-pickup needs --delivery or --event.")
+    payload: dict[str, Any] = {
         "delivery_id": delivery_id,
         "session_id": session_id,
         "generation": int(generation),
     }
+    if event_id is not None:
+        payload["event_id"] = int(event_id)
 
     def op(conn: sqlite3.Connection) -> dict[str, Any]:
-        dlv = conn.execute(
-            "SELECT * FROM deliveries WHERE delivery_id = ?", (delivery_id,)
-        ).fetchone()
+        if delivery_id:
+            dlv = conn.execute("SELECT * FROM deliveries WHERE delivery_id = ?", (delivery_id,)).fetchone()
+        else:
+            dlv = conn.execute(
+                "SELECT * FROM deliveries WHERE event_id = ? AND session_id = ? AND generation = ?",
+                (int(event_id), session_id, int(generation)),
+            ).fetchone()
         if dlv is None:
-            raise NotFoundError("DELIVERY_NOT_FOUND", f"Delivery {delivery_id!r} not found.")
+            raise NotFoundError("DELIVERY_NOT_FOUND", f"Delivery {delivery_id or event_id!r} not found.")
         ses = conn.execute(
             "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
         ).fetchone()
@@ -938,7 +969,7 @@ def ack_pickup(
         now = utc_now()
         conn.execute(
             "UPDATE deliveries SET status = 'picked_up', updated_at = ? WHERE delivery_id = ?",
-            (now, delivery_id),
+            (now, dlv["delivery_id"]),
         )
         conn.execute(
             "UPDATE sessions SET last_seen_event_id = MAX(last_seen_event_id, ?), updated_at = ? WHERE session_id = ?",
@@ -949,7 +980,7 @@ def ack_pickup(
             (now, session_id),
         )
         return {
-            "delivery_id": delivery_id,
+            "delivery_id": str(dlv["delivery_id"]),
             "session_id": session_id,
             "generation": int(generation),
             "status": "picked_up",

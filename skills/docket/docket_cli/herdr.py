@@ -321,7 +321,8 @@ def deliver_to_session(
             turn_confirmed = _agent_is_busy(info)
         except HerdrError:
             turn_confirmed = False
-        final_status = "started" if turn_confirmed else "sent"
+        # A busy pane is not a receipt: only ack-pickup or the session's own Docket action marks pickup.
+        final_status = "sent"
     except HerdrError as exc:
         error_text = f"[{exc.code}] {exc.message}"
         if exc.code in {"timeout", "agent_prompt_stalled", "HERDR_TIMEOUT"}:

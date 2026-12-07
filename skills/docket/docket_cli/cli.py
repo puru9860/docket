@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import sys
 from typing import Any, Sequence
@@ -87,6 +88,114 @@ def _print_output(data: Any, *, as_json: bool) -> None:
             print(f"{key}: {value}")
 
 
+def _spec_non_goals(spec: dict[str, Any]) -> Any:
+    if "non_goals" in spec and spec["non_goals"] is None:
+        raise ValidationError("INVALID_NON_GOALS", "non_goals must be a list of non-empty strings; omit it or pass [].")
+    return spec.get("non_goals")
+
+
+def _short(text: str, limit: int = 100) -> str:
+    lines = (text or "").strip().splitlines()
+    first = lines[0] if lines else ""
+    return first[:limit] + (" ..." if len(first) > limit or len(lines) > 1 else "")
+
+
+def _label(text: str) -> str:
+    return text if text.isprintable() else json.dumps(text, ensure_ascii=False)
+
+
+def _cmd(name: str, project: Path, **opts: Any) -> str:
+    # The --opt=value form keeps values that start with "-" from parsing as options.
+    parts = [f"--{k.replace('_', '-')}={shlex.quote(str(v))}" for k, v in opts.items() if v is not None]
+    return " ".join(["docket", name, f"--project={shlex.quote(str(project))}", *parts])
+
+
+def _listing(items: list[str], limit: int = 25) -> str:
+    return ", ".join(items[:limit]) + (f", (+ {len(items) - limit} more)" if len(items) > limit else "") if items else "(none)"
+
+
+def render_status_text(snap: dict[str, Any], project: Path, run_id: str | None) -> str:
+    lines = [f"cursor: {snap['cursor']}"]
+    for run in snap["runs"]:
+        integ = (run.get("integration") or {}).get("status") or "none"
+        lines.append(f"run {run['run_id']} [{run['role_mode']}] {run['status']} rev {run['revision']} | integration: {integ} | {_short(run['title'], 80)}")
+        codes = {m["milestone_id"]: _label(m["code"]) for m in run["milestones"]}
+        for ms in run["milestones"]:
+            row = (f"  {_label(ms['code'])} {ms['status']} rev {ms['revision']} | round {ms['current_round']}, "
+                   f"corrections {ms['correction_rounds']}/{ms['max_correction_rounds']}")
+            if ms.get("hold_reason"):
+                row += f" | hold: {_short(ms['hold_reason'], 80)}"
+            if ms["rounds"]:
+                row += f" | evidence: {_cmd('evidence', project, run_id=run['run_id'], milestone=ms['code'])}"
+            lines.append(row)
+        for q in run["questions"]:
+            if q["status"] == "open":
+                where = codes.get(q["milestone_id"], "run")
+                lines.append(f"  open {q['code']} ({q['kind']}, {where}): {_short(q['prompt'])}")
+    lims = [lim["limitation_id"] for lim in snap["active_limitations"]]
+    lines.append(f"active limitations: {_listing(lims)}")
+    for key in ("conversations", "spawns"):
+        counts: dict[str, int] = {}
+        for item in snap[key]:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        lines.append(f"{key}: " + (", ".join(f"{n} {st}" for st, n in sorted(counts.items())) or "none"))
+    lines.append("recent request_ids:")
+    lines.extend(f"  {op['request_id']} {op['command']} ({op['caller']})" for op in snap["recent_operations"][:5])
+    lines.append(f"details: {_cmd('status', project, run_id=run_id)} --json")
+    return "\n".join(lines)
+
+
+def render_evidence_text(ev: dict[str, Any], project: Path, milestone: str) -> str:
+    ref = {"run_id": ev["run_id"], "milestone": milestone, "round": ev["round_number"]}
+    lines = [
+        f"round {ev['round_number']} of {_label(milestone)}: {ev['status']}",
+        f"evidence_sha256: {ev['evidence_sha256']}",
+        f"candidate_tree: {ev['candidate_tree']}",
+        f"changed ({len(ev['changed_paths'])}): {_listing(ev['changed_paths'])}",
+        f"verify: {ev['verify_status']}",
+    ]
+    for res in ev.get("verify_results") or []:
+        mark = "passed" if res.get("passed") else "failed"
+        lines.append(f"  - [{mark}] exit={res.get('exit_code')} {res.get('duration_ms')}ms `{_short(res['command'])}`")
+        if not res.get("passed") and res.get("compare") == "pytest":
+            for key in ("reasons", "new_failures", "missing_tests", "new_collection_errors", "unmet_targets"):
+                if res.get(key):
+                    lines.append(f"      {key}: {_listing(res[key], 10)}")
+    log_lines = (ev.get("verify_log") or "").splitlines()
+    if ev["verify_status"] == "failed" and log_lines:
+        lines.append(f"verify log (last {min(20, len(log_lines))} of {len(log_lines)} lines):")
+        lines.extend(f"  {line}" for line in log_lines[-20:])
+    if ev.get("empty_delta_note"):
+        lines.append(f"empty delta note: {ev['empty_delta_note']}")
+    gate = ev.get("fix_gate")
+    if isinstance(gate, dict):
+        # Self-attested submits store a caller-supplied fix_gate, so no field is guaranteed.
+        lines.append(f"fix gate: {gate.get('overall')}")
+        checks = gate.get("checks")
+        for chk in checks if isinstance(checks, list) else []:
+            if not isinstance(chk, dict):
+                lines.append(f"  - unrecognized check: {_short(json.dumps(chk, ensure_ascii=False))}")
+                continue
+            reasons = chk.get("reasons")
+            why = f" ({', '.join(map(str, reasons))})" if isinstance(reasons, list) and reasons else ""
+            lines.append(f"  - {chk.get('criterion_id')} {chk.get('status')}{why} baseline exit {chk.get('baseline_exit')}, "
+                         f"candidate exit {chk.get('candidate_exit')}")
+    if ev["findings"]:
+        lines.append("findings:")
+        for f in ev["findings"]:
+            ident = f"{f['key']}/{f['code']}" if f.get("key") else f["code"]
+            crit = f" ({f['criterion_id']})" if f.get("criterion_id") else ""
+            lines.append(f"  - {ident} [{f['status']}] {f['bucket']}{crit}: {_short(f['title'])}")
+    scope = ev["scope_report"]
+    if scope["status"] == "no_boundary_paths":
+        lines.append("scope (advisory): no boundary paths declared")
+    else:
+        lines.append(f"scope (advisory): outside boundary paths: {_listing(scope['outside_boundary_paths'])}")
+    lines.append(f"diff: {_cmd('diff', project, **ref)}")
+    lines.append(f"full evidence: {_cmd('evidence', project, **ref)} --json")
+    return "\n".join(lines)
+
+
 def make_common_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -163,9 +272,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--planner-model")
     p_rc.add_argument("--reviewer-harness")
     p_rc.add_argument("--reviewer-model")
+    p_rc.add_argument(
+        "--planner-pane-id",
+        default=os.environ.get("HERDR_PANE_ID") or None,
+        help="Herdr pane of the planner (default: HERDR_PANE_ID of the creating pane)",
+    )
 
     p_rf = run_sub.add_parser("finish", parents=[common])
     p_rf.add_argument("--run-id", required=True)
+    p_rf.add_argument(
+        "--integration-override",
+        action="store_true",
+        help="Finish without a passing integration check (protected; needs the human instruction)",
+    )
+
+    p_ri = run_sub.add_parser("integrate", parents=[common], help="Re-run all approved checks on the final tree")
+    p_ri.add_argument("--run-id", required=True)
 
     p_rx = run_sub.add_parser("cancel", parents=[common])
     p_rx.add_argument("--run-id", required=True)
@@ -178,7 +300,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ma.add_argument("--run-id", required=True)
     p_ma.add_argument("--code", required=True)
     p_ma.add_argument("--title", required=True)
-    p_ma.add_argument("--depends-on", action="append", default=[])
+    p_ma.add_argument("--depends-on", action="append", default=None)
+    p_ma.add_argument(
+        "--independent", action="store_true", help="Opt out of the default dependency on the previous milestone"
+    )
     p_ma.add_argument("--builder-harness")
     p_ma.add_argument("--builder-model")
     p_ma.add_argument("--reviewer-harness")
@@ -271,6 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--capture-git", action="store_true")
     p_sub.add_argument("--run-verify", action="store_true")
     p_sub.add_argument("--fix-cmds-json")
+    p_sub.add_argument("--empty-delta-note", help="Why the captured tree has no changes although the contract expects edits")
     p_sub.add_argument("--expected-revision", type=int)
 
     p_chk = sub.add_parser("checkout", parents=[common], help="Export isolated baseline/candidate checkout")
@@ -296,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--milestone", required=True)
     p_probe.add_argument("--cmd", dest="probe_cmd", required=True)
     p_probe.add_argument("--timeout", type=int, default=60)
+    p_probe.add_argument("--signature", help="Regex that must appear in baseline output to count as reproduced")
 
     p_dec = sub.add_parser("decide", parents=[common], help="Record a review verdict")
     p_dec.add_argument("--run-id", required=True)
@@ -311,6 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--evidence-sha256")
     p_dec.add_argument("--expected-revision", type=int)
     p_dec.add_argument("--round", type=int)
+    p_dec.add_argument(
+        "--resolved", action="append", default=None, help="Finding key(s) from the last reviewed round now fixed (K1 or K1,K2)"
+    )
 
     p_disp = sub.add_parser("dispute", parents=[common], help="Dispute a finding via limitation")
     p_disp.add_argument("--run-id", required=True)
@@ -476,7 +606,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--poll-interval", type=float, default=0.05)
 
     p_ack = sub.add_parser("ack-pickup", parents=[common], help="Confirm generation-bound pickup of delivery")
-    p_ack.add_argument("--delivery", required=True)
+    p_ack_target = p_ack.add_mutually_exclusive_group(required=True)
+    p_ack_target.add_argument("--delivery")
+    p_ack_target.add_argument("--event", type=int, help="Event id from the prompt's receipt line")
     p_ack.add_argument("--session", required=True)
     p_ack.add_argument("--generation", type=int, required=True)
 
@@ -606,7 +738,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 
     if args.cmd == "run":
         if args.subcmd == "create":
-            return engine.create_run(
+            created = engine.create_run(
                 caller,
                 title=args.title,
                 goal=args.goal,
@@ -619,8 +751,34 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 reviewer_model=args.reviewer_model,
                 request_id=request_id,
             )
+            pane = (args.planner_pane_id or "").strip()
+            with store.read_tx() as conn:
+                run_status = conn.execute("SELECT status FROM runs WHERE run_id = ?", (created["run_id"],)).fetchone()
+                has_planner = conn.execute(
+                    """
+                    SELECT 1 FROM sessions WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                      AND status IN ('pending', 'active', 'idle')
+                    """,
+                    (created["run_id"],),
+                ).fetchone()
+            # Only the first registration on a live run binds the creator pane, so a replayed create keeps a
+            # newer binding and never revives a cancelled or finished run.
+            if pane and has_planner is None and run_status is not None and run_status["status"] == "active":
+                register_session_hook(
+                    store, role="planner", run_id=created["run_id"], pane_id=pane, state_dir=resolve_state_dir()
+                )
+            # The response stays exactly the recorded run.create result; the planner binding is visible in status.
+            return created
         if args.subcmd == "finish":
-            return engine.finish_run(caller, args.run_id, request_id=request_id)
+            return engine.finish_run(
+                caller,
+                args.run_id,
+                integration_override=args.integration_override,
+                user_instruction=user_instruction,
+                request_id=request_id,
+            )
+        if args.subcmd == "integrate":
+            return engine.integrate_run(caller, args.run_id, request_id=request_id)
         if args.subcmd == "cancel":
             return engine.cancel_run(
                 caller,
@@ -632,12 +790,14 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 
     if args.cmd == "milestone":
         if args.subcmd == "add":
+            if args.independent and args.depends_on:
+                raise ValidationError("INVALID_DEPENDENCY", "--independent cannot be combined with --depends-on.")
             return engine.add_milestone(
                 caller,
                 args.run_id,
                 code=args.code,
                 title=args.title,
-                depends_on=args.depends_on,
+                depends_on=[] if args.independent else args.depends_on,
                 builder_harness=args.builder_harness,
                 builder_model=args.builder_model,
                 reviewer_harness=args.reviewer_harness,
@@ -682,6 +842,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 boundary_rows=spec.get("boundary_rows") or [],
                 checklist=spec.get("checklist"),
                 verify_cmds=spec.get("verify_cmds"),
+                expects_edits=spec.get("expects_edits", True),
+                non_goals=_spec_non_goals(spec),
                 questions=spec.get("questions"),
                 expected_revision=args.expected_revision,
                 request_id=request_id,
@@ -728,6 +890,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
                 reason=args.reason,
                 checklist=spec.get("checklist"),
                 verify_cmds=spec.get("verify_cmds"),
+                expects_edits=spec.get("expects_edits", True),
+                non_goals=_spec_non_goals(spec),
                 user_instruction=user_instruction,
                 expected_revision=args.expected_revision,
                 request_id=request_id,
@@ -749,6 +913,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             capture_git=args.capture_git,
             run_verify=args.run_verify,
             fix_check_cmds=_load_json_input(args.fix_cmds_json, default=None),
+            empty_delta_note=args.empty_delta_note,
             expected_revision=args.expected_revision,
             request_id=request_id,
         )
@@ -783,6 +948,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             args.milestone,
             cmd=args.probe_cmd,
             timeout=args.timeout,
+            signature=args.signature,
         )
 
     if args.cmd == "decide":
@@ -797,6 +963,11 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
             evidence_sha256=args.evidence_sha256,
             expected_revision=args.expected_revision,
             expected_round=args.round,
+            resolved_keys=(
+                [k.strip() for item in args.resolved for k in item.split(",") if k.strip()]
+                if args.resolved is not None
+                else None
+            ),
             request_id=request_id,
         )
 
@@ -1019,6 +1190,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         return ack_pickup(
             store,
             delivery_id=args.delivery,
+            event_id=args.event,
             session_id=args.session,
             generation=args.generation,
             caller=caller,
@@ -1124,6 +1296,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "watch" and not as_json:
             if payload.get("banner"):
                 print(payload["banner"])
+        elif args.cmd in {"status", "evidence"} and not as_json:
+            project = Path(getattr(args, "project", os.environ.get("DOCKET_PROJECT", "."))).resolve()
+            if args.cmd == "status":
+                print(render_status_text(payload, project, args.run_id))
+            else:
+                print(render_evidence_text(payload, project, args.milestone))
         else:
             _print_output(payload, as_json=as_json)
         return exit_code

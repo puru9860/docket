@@ -67,6 +67,7 @@ class Conductor:
         state_dir: Path | str | None = None,
         nudge_backoff_s: float = 60.0,
         max_nudge_attempts: int = 3,
+        idle_alert_s: float = 600.0,
     ) -> None:
         self.store = store
         self.herdr = herdr
@@ -74,6 +75,7 @@ class Conductor:
         self.state_dir = Path(state_dir).resolve() if state_dir is not None else None
         self.nudge_backoff_s = max(0.0, float(nudge_backoff_s))
         self.max_nudge_attempts = max(1, int(max_nudge_attempts))
+        self.idle_alert_s = max(0.0, float(idle_alert_s))
         self._baseline_retry_after: dict[str, float] = {}
 
     _INFLIGHT_LEASE_S: float = 420.0
@@ -132,6 +134,22 @@ class Conductor:
         herdr_name = _session_herdr_name(ses)
         harness = str(ses["harness"] or "").strip()
         model = str(ses["model"] or "").strip() or None
+        if str(ses["role"]) == "builder" and str(ses["workflow_kind"]) == "run":
+            with self.store.read_tx() as conn:
+                mode = conn.execute("SELECT role_mode FROM runs WHERE run_id = ?", (str(ses["workflow_id"]),)).fetchone()
+            if mode is not None and mode["role_mode"] == "2-role":
+                # 2-role work runs in the planner's own pane; Docket never starts a separate builder agent.
+                return {
+                    "session_id": session_id,
+                    "agent_name": agent_name,
+                    "pane_id": "",
+                    "harness": harness,
+                    "model": model,
+                    "ready": False,
+                    "code": "PLANNER_PANE_UNBOUND",
+                    "error": "2-role builder work runs in the planner pane; register it with "
+                    "`docket session register --role planner --run-id <run> --pane-id <pane>`.",
+                }
         if not harness:
             raise HerdrError("HARNESS_MISSING", f"Session {session_id!r} has no harness configured.")
 
@@ -737,7 +755,22 @@ class Conductor:
             candidates = [r for r in candidates if r["role"] == eff_target or r["agent_name"] == eff_target]
         return [r for r in candidates if self._event_is_actionable(conn, ev, r)]
 
+    def _with_receipt(self, text: str, event_id: int, ses: sqlite3.Row) -> str:
+        """End a delivered prompt with its pickup receipt command (the one receipt formatter)."""
+        proj = str(self.store.project_root)
+        docket_cmd = f"python3 {shlex.quote(str(_DOCKET_BIN))} --project {shlex.quote(proj)}"
+        receipt = (
+            f"\n\nReceipt (run this first): `{docket_cmd} --caller {shlex.quote(str(ses['role'] or 'builder'))} ack-pickup "
+            f"--event {int(event_id)} --session {ses['session_id']} --generation {int(ses['generation'])}`"
+        )
+        if text.rstrip().endswith(receipt.strip()):
+            return text
+        return text.rstrip("\n") + receipt + "\n"
+
     def _build_event_prompt(self, ev: dict[str, Any], ses: sqlite3.Row) -> str:
+        return self._with_receipt(self._render_event_prompt(ev, ses), int(ev["event_id"]), ses)
+
+    def _render_event_prompt(self, ev: dict[str, Any], ses: sqlite3.Row) -> str:
         """Render a complete, role-clean, actionable prompt for the target session."""
         proj = str(self.store.project_root)
         docket_cmd = f"python3 {shlex.quote(str(_DOCKET_BIN))} --project {shlex.quote(proj)}"
@@ -887,10 +920,33 @@ class Conductor:
         except DocketError:
             pass
 
+        next_step = ""
+        if kind == "run" and ev_type in {"delivery.unconfirmed", "builder.idle"}:
+            p = ev["payload"] or {}
+            next_step = (
+                f"\nCheck pane {p.get('pane_id') or '?'} ({p.get('agent_name') or p.get('subject_session')}): "
+                + (
+                    "the prompt was never acknowledged after the retry cap; re-prompt it or relaunch the session."
+                    if ev_type == "delivery.unconfirmed"
+                    else "the builder picked up its work but has been idle with no submission or question; nudge it or "
+                    "ask it to run `submit --blocked --summary \"<question>\"`."
+                )
+            )
+        if kind == "run" and ev_type == "run.ready_to_finish":
+            with self.store.read_tx() as conn:
+                run_row = conn.execute("SELECT repo_root FROM runs WHERE run_id = ?", (wid,)).fetchone()
+            finish = f"`{docket_cmd} run finish --run-id {wid} --json`"
+            next_step = (
+                f"\nAll milestones are approved or cancelled. Next: `{docket_cmd} run integrate --run-id {wid} --json`, "
+                f"then {finish} once integration passes."
+                if run_row is not None and run_row["repo_root"]
+                else f"\nAll milestones are approved or cancelled. Next: {finish}."
+            )
         return (
             f"# Docket Event: {kind} {ev_type}\n"
             f"id={wid} event={ev['event_id']} "
             f"payload={json.dumps(ev['payload'], sort_keys=True)}"
+            f"{next_step}"
         )
 
     def _record_pending_delivery(
@@ -1229,6 +1285,9 @@ class Conductor:
 
     def step(self, *, after_event_id: int = 0, auto_launch: bool = True) -> dict[str, Any]:
         """Auto-launch missing panes (when configured), deliver events, and nudge idle panes."""
+        # The Stop hook re-announces deliveries outside the conductor; it spends attempts against this same cap.
+        if self.store.get_meta("delivery_attempt_cap") != str(self.max_nudge_attempts):
+            self.store.set_meta("delivery_attempt_cap", str(self.max_nudge_attempts))
         reap_blocked = self._reap_retired_worker_panes()
         launched_out: list[dict[str, Any]] = []
         blocked_out: list[dict[str, Any]] = list(reap_blocked)
@@ -1314,29 +1373,16 @@ class Conductor:
                                     }
                                 )
                         continue
-                    if ev["workflow_kind"] == "run" and ses["role"] == "builder" and not has_pane:
-                        with self.store.read_tx() as conn:
-                            r_mode = conn.execute(
-                                "SELECT role_mode FROM runs WHERE run_id = ?",
-                                (str(ev["workflow_id"]),),
-                            ).fetchone()
-                            has_planner_ses = (
-                                conn.execute(
-                                    """
-                                    SELECT 1 FROM sessions
-                                    WHERE workflow_kind = 'run' AND workflow_id = ?
-                                      AND role = 'planner'
-                                      AND status IN ('pending', 'active', 'idle')
-                                    LIMIT 1
-                                    """,
-                                    (str(ev["workflow_id"]),),
-                                ).fetchone()
-                                is not None
-                            )
-                        if r_mode is not None and r_mode["role_mode"] == "2-role" and (
-                            str(ev["event_type"]) != "contract.frozen" or has_planner_ses
-                        ):
-                            continue
+                    if ev["workflow_kind"] == "run" and ses["role"] == "builder":
+                        routed = self._route_2role_builder(ses)
+                        if routed is not None:
+                            if routed.get("code") == "PLANNER_PANE_UNBOUND":
+                                held_this_event = True
+                                if routed.get("first_report"):
+                                    blocked_out.append(routed)
+                                continue
+                            ses = routed["session"]
+                            has_pane = True
                     needs_launch = (not has_pane or ses["status"] in {"pending", "idle"}) and bool(
                         str(ses["harness"] or "").strip()
                     )
@@ -1487,6 +1533,14 @@ class Conductor:
                 ).fetchone()
             if ses_full is None:
                 continue
+            if ses_full["role"] == "builder" and ses_full["workflow_kind"] == "run":
+                routed = self._route_2role_builder(ses_full)
+                if routed is not None:
+                    if routed.get("code") == "PLANNER_PANE_UNBOUND":
+                        if routed.get("first_report"):
+                            blocked_out.append(routed)
+                        continue
+                    ses_full = routed["session"]
 
             agent_name = str(ses_full["agent_name"])
             herdr_name = _session_herdr_name(ses_full)
@@ -1561,8 +1615,11 @@ class Conductor:
                 payload_text = self._build_event_prompt(ev_obj, ses_full)
                 new_payload_sha = self.store.put_blob(payload_text)
             else:
-                payload_text = self.store.get_blob_text(str(row["payload_blob_sha256"]))
-                new_payload_sha = str(row["payload_blob_sha256"])
+                stored = self.store.get_blob_text(str(row["payload_blob_sha256"]))
+                payload_text = self._with_receipt(stored, int(row["event_id"]), ses_full)
+                new_payload_sha = (
+                    str(row["payload_blob_sha256"]) if payload_text == stored else self.store.put_blob(payload_text)
+                )
 
             new_attempt = int(row["attempt"]) + 1
             claim_iso = utc_now()
@@ -1718,7 +1775,7 @@ class Conductor:
                     confirmed = _session_is_busy(after_info)
                 except HerdrError:
                     confirmed = False
-                new_status = "started" if confirmed else "sent"
+                new_status = "sent"
                 err = None
             except HerdrError as exc:
                 confirmed = False
@@ -1756,7 +1813,225 @@ class Conductor:
             "blocked": blocked_out,
             "deliveries": deliveries_out,
             "fallback_nudges": nudges_out,
+            "alerts": self._unconfirmed_delivery_alerts() + self._builder_idle_alerts(),
         }
+
+    def _route_2role_builder(self, ses: sqlite3.Row) -> dict[str, Any] | None:
+        """Bind a 2-role builder to the run's live planner pane, or report a missing or vanished planner once."""
+        run_id = str(ses["workflow_id"])
+        with self.store.read_tx() as conn:
+            mode = conn.execute("SELECT role_mode FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if mode is None or mode["role_mode"] != "2-role":
+                return None
+            planner = conn.execute(
+                """
+                SELECT pane_id, herdr_name, harness_session_ref FROM sessions
+                WHERE workflow_kind = 'run' AND workflow_id = ? AND role = 'planner'
+                  AND status IN ('pending', 'active', 'idle') AND pane_id IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+        # A stored pane only counts while Herdr still reports an agent there (checked outside any transaction).
+        alive = False
+        if planner is not None:
+            for target in dict.fromkeys(t for t in (planner["herdr_name"], planner["pane_id"]) if t):
+                try:
+                    info = self.herdr.get_agent(str(target))
+                except HerdrError:
+                    continue
+                reported = _agent_field(info, "pane_id")
+                if info and (not reported or reported == planner["pane_id"]):
+                    alive = True
+                    break
+        marker = f"planner_pane_unbound:{ses['session_id']}:{int(ses['generation'])}"
+        with self.store.write_tx() as conn:
+            if not alive:
+                first = conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)", (marker, utc_now())
+                ).rowcount == 1
+                return {
+                    "session_id": str(ses["session_id"]),
+                    "agent_name": ses["agent_name"],
+                    "ready": False,
+                    "code": "PLANNER_PANE_UNBOUND",
+                    "first_report": first,
+                    "error": "2-role builder work runs in the planner pane; register it with "
+                    f"`docket session register --role planner --run-id {run_id} --pane-id <pane>`.",
+                }
+            # A repaired binding clears the marker so a later loss is reported again.
+            conn.execute("DELETE FROM schema_meta WHERE key = ?", (marker,))
+            if (ses["pane_id"], ses["herdr_name"]) == (planner["pane_id"], planner["herdr_name"]):
+                return {"session": ses}
+            conn.execute(
+                """
+                UPDATE sessions SET pane_id = ?, herdr_name = ?, harness_session_ref = ?, status = 'active', updated_at = ?
+                WHERE session_id = ? AND generation = ?
+                """,
+                (planner["pane_id"], planner["herdr_name"], planner["harness_session_ref"], utc_now(),
+                 ses["session_id"], int(ses["generation"])),
+            )
+            fresh = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (ses["session_id"],)).fetchone()
+        return {"session": fresh}
+
+    def _unconfirmed_delivery_alerts(self) -> list[dict[str, Any]]:
+        """One delivery.unconfirmed planner wake per delivery that never got a receipt within the retry budget."""
+        now_ts = time.time()
+        with self.store.read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.delivery_id, d.event_id, d.attempt, d.error_text, d.last_nudge_at, d.updated_at,
+                       s.session_id, s.agent_name, s.pane_id, e.workflow_kind, e.workflow_id, e.milestone_id,
+                       e.event_type, e.target_role, e.payload_json
+                FROM deliveries d
+                JOIN sessions s ON s.session_id = d.session_id
+                JOIN events e ON e.event_id = d.event_id
+                WHERE d.status IN ('sent', 'pending', 'failed') AND d.unconfirmed_alerted_at IS NULL
+                  AND d.generation = s.generation AND s.status IN ('pending', 'active', 'idle')
+                  AND e.workflow_kind = 'run'
+                  AND e.event_type NOT IN ('delivery.unconfirmed', 'builder.idle')
+                  AND (d.attempt >= ? OR (d.status = 'sent' AND (
+                       COALESCE(d.error_text, '') LIKE '[timeout]%'
+                       OR COALESCE(d.error_text, '') LIKE '[HERDR_TIMEOUT]%'
+                       OR COALESCE(d.error_text, '') LIKE '[agent_prompt_stalled]%')))
+                """,
+                (self.max_nudge_attempts,),
+            ).fetchall()
+        alerts: list[dict[str, Any]] = []
+        for row in rows:
+            last = _parse_iso_ts(row["last_nudge_at"]) or _parse_iso_ts(row["updated_at"]) or now_ts
+            # The last attempt gets one backoff to be acknowledged before the planner is woken.
+            if now_ts - last < self.nudge_backoff_s:
+                continue
+            with self.store.write_tx() as conn:
+                ses_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (row["session_id"],)).fetchone()
+                ev_obj = {
+                    "event_id": int(row["event_id"]),
+                    "workflow_kind": row["workflow_kind"],
+                    "workflow_id": row["workflow_id"],
+                    "milestone_id": row["milestone_id"],
+                    "event_type": row["event_type"],
+                    "target_role": row["target_role"],
+                    "payload": json.loads(row["payload_json"]),
+                }
+                if ses_row is None or not self._event_is_actionable(conn, ev_obj, ses_row):
+                    # The work this delivery asked for is done or moot, so it is closed without a wake.
+                    conn.execute(
+                        "UPDATE deliveries SET unconfirmed_alerted_at = ? WHERE delivery_id = ?",
+                        (f"suppressed {utc_now()}", row["delivery_id"]),
+                    )
+                    continue
+                marked = conn.execute(
+                    """
+                    UPDATE deliveries SET unconfirmed_alerted_at = ?
+                    WHERE delivery_id = ? AND unconfirmed_alerted_at IS NULL AND status IN ('sent', 'pending', 'failed')
+                      AND generation = (SELECT generation FROM sessions WHERE session_id = ? AND status IN ('pending', 'active', 'idle'))
+                    """,
+                    (utc_now(), row["delivery_id"], row["session_id"]),
+                ).rowcount
+                if not marked:
+                    continue
+                payload = {
+                    "delivery_id": row["delivery_id"],
+                    "subject_session": row["session_id"],
+                    "agent_name": row["agent_name"],
+                    "pane_id": row["pane_id"],
+                    "unacknowledged_event": int(row["event_id"]),
+                    "unacknowledged_event_type": row["event_type"],
+                }
+                self.store.emit_event(
+                    conn, "run", str(row["workflow_id"]), "delivery.unconfirmed",
+                    milestone_id=row["milestone_id"], target_role="planner", payload=payload,
+                )
+            alerts.append({"event_type": "delivery.unconfirmed", **payload})
+        return alerts
+
+    def _builder_idle_alerts(self) -> list[dict[str, Any]]:
+        """One builder.idle planner wake when a 3-role builder sits idle after pickup with no submission or question."""
+        with self.store.read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT s.session_id, s.generation, s.agent_name, s.herdr_name, s.pane_id,
+                           m.milestone_id, m.current_round, m.status AS ms_status, r.run_id,
+                           (
+                               SELECT MAX(e.event_id) FROM events e
+                               WHERE e.milestone_id = m.milestone_id AND e.target_role = 'builder'
+                                 AND e.event_type IN (
+                                     'contract.frozen', 'round.changes_requested', 'contract.amended',
+                                     'milestone.handed_off', 'question.answered'
+                                 )
+                           ) AS work_event
+                    FROM sessions s
+                    JOIN milestones m ON m.milestone_id = s.milestone_id
+                    JOIN runs r ON r.run_id = s.workflow_id
+                    WHERE s.workflow_kind = 'run' AND s.role = 'builder' AND s.status IN ('active', 'idle')
+                      AND s.pane_id IS NOT NULL AND r.role_mode = '3-role' AND r.status = 'active'
+                      AND m.status IN ('building', 'changes_requested')
+                ) w
+                WHERE EXISTS (
+                      SELECT 1 FROM deliveries d
+                      WHERE d.session_id = w.session_id AND d.generation = w.generation AND d.status = 'picked_up'
+                        AND d.event_id = w.work_event
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM questions q WHERE q.milestone_id = w.milestone_id AND q.status = 'open'
+                  )
+                """
+            ).fetchall()
+        alerts: list[dict[str, Any]] = []
+        now_ts = time.time()
+        for row in rows:
+            # A new work event or a rebound pane starts a fresh idle clock and its own alert.
+            work = f"{row['session_id']}:{int(row['generation'])}:{int(row['work_event'])}:{row['pane_id']}"
+            since_key, alerted_key = f"builder_idle_since:{work}", f"builder_idle_alerted:{work}"
+            # Idle must be observed on the builder's own pane: the alias first, then the recorded pane id.
+            idle = False
+            for target in dict.fromkeys((_session_herdr_name(row), str(row["pane_id"]))):
+                try:
+                    info = self.herdr.get_agent(target)
+                except HerdrError:
+                    continue
+                reported = _agent_field(info, "pane_id")
+                if info and (not reported or reported == row["pane_id"]):
+                    idle = _session_is_idle(info)
+                    break
+            with self.store.write_tx() as conn:
+                if not idle:
+                    # Busy, blocked, unknown or vanished panes are no evidence of idling and restart the clock.
+                    conn.execute("DELETE FROM schema_meta WHERE key = ?", (since_key,))
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)", (since_key, str(now_ts))
+                )
+                since = float(conn.execute("SELECT value FROM schema_meta WHERE key = ?", (since_key,)).fetchone()[0])
+                still = conn.execute(
+                    """
+                    SELECT 1 FROM milestones m
+                    WHERE m.milestone_id = ? AND m.status IN ('building', 'changes_requested') AND m.current_round = ?
+                      AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.milestone_id = m.milestone_id AND q.status = 'open')
+                    """,
+                    (row["milestone_id"], int(row["current_round"])),
+                ).fetchone()
+                if still is None or now_ts - since < self.idle_alert_s:
+                    continue
+                if conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)", (alerted_key, utc_now())
+                ).rowcount != 1:
+                    continue
+                payload = {
+                    "subject_session": row["session_id"],
+                    "agent_name": row["agent_name"],
+                    "pane_id": row["pane_id"],
+                    "idle_since": datetime.fromtimestamp(since, timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "work_round": int(row["current_round"]) + 1,
+                }
+                self.store.emit_event(
+                    conn, "run", str(row["run_id"]), "builder.idle",
+                    milestone_id=row["milestone_id"], target_role="planner", payload=payload,
+                )
+            alerts.append({"event_type": "builder.idle", **payload})
+        return alerts
 
     def _find_planner_attention_events(
         self, *, after_event_id: int, start_max_event_id: int
@@ -1765,6 +2040,8 @@ class Conductor:
         attn: list[dict[str, Any]] = []
         page_after = int(after_event_id)
         run_attn_events = {
+            "delivery.unconfirmed",
+            "builder.idle",
             "round.approved",
             "run.ready_to_finish",
             "milestone.escalated",

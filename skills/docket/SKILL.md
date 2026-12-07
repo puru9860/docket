@@ -15,44 +15,52 @@ Docket unifies three peer workflows on one `.docket/v2/state.db` SQLite WAL stor
 
 Inside the Docket repo, invoke `skills/docket/bin/docket`. Outside the repo when installed as a skill, invoke `~/.agents/skills/docket/bin/docket` (or add that `bin/` directory to `PATH` so `docket ...` resolves directly). Never run `pytest` or bare `import docket_cli` without `PYTHONPYCACHEPREFIX`.
 
-## Starting Workflows
+## Start-up Sequence
+
+The one ordered sequence for a coding run, run by the planner from its own Herdr pane.
+Plain output is concise and carries every ID the next step needs; add `--json` only when a script parses the output.
 
 ```bash
-# 0. Initialize store and verify runtime/hooks
-docket init --project . --json
-docket doctor --test-wake --json
+docket init --project .                                   # 1. store and runtime
+docket doctor --test-wake                                 # 2. hooks and harnesses
+docket run create --project . --title "Fix auth race" --goal "..." --role-mode 2-role --repo-root .  # 3. registers this pane as planner
+docket limitation list                                    # 4. accepted limitations and models
+docket catalog show --summary
+docket milestone add --run-id <run_id> --code M01 --title "..."  # 5. one small milestone at a time
+docket plan draft --run-id <run_id> --milestone M01 --spec-json @contract.json  # 6. explicit check_cmd per criterion
+docket conduct --project . --timeout 1800 --json          # 7. background; returns on planner_turn or blocked (critique, verdicts, escalations)
+docket plan freeze --run-id <run_id> --milestone M01 --user-instruction "<the user's reply, quoted>"  # 8. only after the user approves
+docket status --run-id <run_id>                           # 9. repeat 7 until every milestone is approved
+docket run integrate --run-id <run_id>                    # 10. Git-backed runs only: finish requires it to pass
+docket run finish --run-id <run_id>
+```
 
-# 1. Start a coding run (2-role or 3-role)
-docket run create --project . --title "Fix auth race" --goal "..." --role-mode 2-role --repo-root . --json
-docket milestone add --run-id <run_id> --code M01 --title "..." --json
-docket plan draft --run-id <run_id> --milestone M01 --spec-json @contract.json --json
-docket plan freeze --run-id <run_id> --milestone M01 --user-instruction "User approved contract" --json
-docket submit --run-id <run_id> --milestone M01 --capture-git --run-verify --summary "..." --json
-docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --evidence-sha256 <sha256> --expected-revision <rev> --caller reviewer --json
-docket run finish --run-id <run_id> --json
+Builders submit with `docket submit --run-id <run_id> --milestone M01 --capture-git --run-verify --summary "..."`; reviewers decide with `docket decide --run-id <run_id> --milestone M01 --verdict approve --probe-note "..." --summary "..." --evidence-sha256 <sha256> --expected-revision <rev> --caller reviewer`.
 
-# 2. Run a peer discussion (standalone or add --run-id / --milestone / --phase)
-docket discuss create --project . --topic "Design fork" --mode pair --participants-json @peers.json --json
-docket discuss post --conversation <conversation_id> --sender opus --kind proposal --body "..." --caller participant --json
-docket discuss conclude --conversation <conversation_id> --summary "..." --json
+## Discussions and Spawns
 
-# 3. Launch parallel subagents (standalone or add --run-id / --milestone / --phase)
-docket spawn create --project . --workers-json @workers.json --wake all --max-parallel 4 --json
-docket spawn complete --spawn <spawn_id> --summary "..." --caller spawn_worker --json
-docket spawn show --batch <batch_id> --json
+```bash
+# Peer discussion (standalone or add --run-id / --milestone / --phase)
+docket discuss create --project . --topic "Design fork" --mode pair --participants-json @peers.json
+docket discuss post --conversation <conversation_id> --sender opus --kind proposal --body "..." --caller participant
+docket discuss conclude --conversation <conversation_id> --summary "..."
+
+# Parallel subagents (standalone or add --run-id / --milestone / --phase)
+docket spawn create --project . --workers-json @workers.json --wake all --max-parallel 4
+docket spawn complete --spawn <spawn_id> --summary "..." --caller spawn_worker
+docket spawn show --batch <batch_id>
 ```
 
 ## Inspection, Catalog, & Usage
 
 ```bash
-docket status --project . --json
+docket status --project .                 # concise; --json for the full snapshot
 docket prompt --run-id <run_id> --milestone M01 --role builder
 docket diff --run-id <run_id> --milestone M01
-docket evidence --run-id <run_id> --milestone M01
+docket evidence --run-id <run_id> --milestone M01   # concise; --json for logs and full records
 docket checkout --run-id <run_id> --milestone M01 --which candidate
-docket conduct --project . --timeout 300 --json  # returns early on stop_reason: "planner_turn" or "blocked"
-docket catalog show --summary --json
-docket usage --run-id <run_id> --record --json
+docket catalog show --summary
+docket usage --run-id <run_id> --record
 docket help planner
 ```
 

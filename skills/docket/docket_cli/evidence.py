@@ -15,6 +15,7 @@ from .common import (
     CHECKOUT_NONCE_RELPATH,
     atomic_write_bytes,
     canonical_json,
+    cmd_tokens,
     ensure_private_dir,
     new_id,
     run_workdir_lock,
@@ -967,3 +968,44 @@ def export_checkout(
         _run_export()
 
     return target
+
+
+def find_tracked_abs_paths(repo_root: Path | str, commands: list[str]) -> list[dict[str, str]]:
+    """Return absolute or ~ paths in commands that resolve to the repo root or a tracked file/dir in it."""
+    repo = Path(inspect_repo(repo_root)["path"])
+    raw_paths: set[str] = set()
+    for cmd in commands:
+        for tok in cmd_tokens(cmd):
+            for val in (tok, tok.split("=", 1)[1] if "=" in tok else ""):
+                if val.startswith(("/", "~")):
+                    raw_paths.add(val)
+    hits: list[dict[str, str]] = []
+    for raw in sorted(raw_paths):
+        real = Path(os.path.realpath(os.path.expanduser(raw)))
+        if real != repo and not real.is_relative_to(repo):
+            continue
+        if real == repo:
+            hits.append({"path": raw, "resolved": str(real)})
+            continue
+        rel = real.relative_to(repo).as_posix()
+        res = _run_git(repo, "ls-files", "-z", "--", f":(literal){rel}", timeout=30)
+        if res.returncode != 0:
+            raise StorageError(
+                "GIT_INVENTORY_FAILED",
+                f"git ls-files failed while checking command paths: {res.stderr.strip()}",
+            )
+        if res.stdout:
+            hits.append({"path": raw, "resolved": str(real)})
+    return hits
+
+
+def assert_no_tracked_abs_paths(repo_root: Path | str, commands: list[str]) -> None:
+    hits = find_tracked_abs_paths(repo_root, commands)
+    if hits:
+        raise ValidationError(
+            "ABSOLUTE_REPO_PATH",
+            "Commands must not reference tracked repo files by absolute path, because gates run them in an "
+            f"exported checkout: {[h['path'] for h in hits]}. Use a path relative to the repo root, "
+            "or a tool runner such as uv run.",
+            details={"paths": hits},
+        )

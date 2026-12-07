@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 from typing import Any, Iterator
 
@@ -371,3 +372,50 @@ def normalize_herdr_name(raw_name: str) -> str:
     prefix = cleaned[: 32 - 1 - len(suffix)].rstrip("-_") or "agent"
     return f"{prefix}-{suffix}"
 
+
+
+def cmd_tokens(cmd: str) -> list[str]:
+    """Split a shell command into words and operators, falling back to whitespace on bad quoting."""
+    # Drop shell comments first: # starts a comment only at the start of a word outside quotes,
+    # while shlex would also cut words like report#v1.txt.
+    kept: list[str] = []
+    quote = ""
+    escaped = False
+    in_comment = False
+    word_start = True
+    for ch in cmd:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                word_start = True
+                kept.append(ch)
+            continue
+        boundary = False
+        if escaped and ch == "\n":
+            # Backslash-newline is a line continuation: the shell removes both before splitting words.
+            kept.pop()
+            escaped = False
+            continue
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and word_start:
+            in_comment = True
+            continue
+        else:
+            boundary = ch.isspace() or ch in ";&|()"
+        kept.append(ch)
+        # An escaped or quoted space stays inside the word, so only unquoted separators start a new word.
+        word_start = boundary
+    lex = shlex.shlex("".join(kept), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        return list(lex)
+    except ValueError:
+        return cmd.split()

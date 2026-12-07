@@ -164,11 +164,11 @@ class Phase4TransportTests(unittest.TestCase):
             session_id=ses_id,
             payload_text="Start implementing M01",
         )
-        self.assertEqual(dlv["status"], "started")
+        self.assertEqual(dlv["status"], "sent")
         self.assertTrue(dlv["turn_confirmed"])
         with self.store.read_tx() as conn:
             row = conn.execute("SELECT * FROM deliveries WHERE delivery_id = ?", (dlv["delivery_id"],)).fetchone()
-        self.assertEqual(row["status"], "started")
+        self.assertEqual(row["status"], "sent")
         self.assertEqual(self.store.get_blob_text(row["payload_blob_sha256"]), "Start implementing M01")
 
     def test_unified_conductor_across_workflows_and_idle_fallback_nudge(self) -> None:
@@ -242,7 +242,7 @@ class Phase4TransportTests(unittest.TestCase):
         self.assertEqual(len(res["fallback_nudges"]), 1)
         self.assertEqual(res["fallback_nudges"][0]["agent_name"], "sol-idle")
         self.assertEqual(res["fallback_nudges"][0]["attempt"], 2)
-        self.assertEqual(res["fallback_nudges"][0]["status"], "started")
+        self.assertEqual(res["fallback_nudges"][0]["status"], "sent")
 
     def test_wakes_generation_ack_hook_wrapper_and_doctor(self) -> None:
         # doctor --test-wake exercises wake.sh and agy-wake.sh end-to-end
@@ -335,6 +335,7 @@ class Phase4TransportTests(unittest.TestCase):
             "planner",
             title="AutoLaunch",
             goal="Launch visible panes",
+            role_mode="3-role",
             planner_harness="opencode",
             planner_model="muse-spark",
             reviewer_harness="codex",

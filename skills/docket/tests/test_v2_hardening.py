@@ -18,6 +18,7 @@ BIN_DOCKET = SKILL_DIR / "bin" / "docket"
 if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
+from _gate_support import open_keys
 from docket_cli import cli, wakes
 from docket_cli.catalog import load_catalog, render_catalog_summary, save_catalog, set_harness, set_model
 from docket_cli.collab import CollabEngine
@@ -63,6 +64,7 @@ def _crit(
     *,
     kind: str = "feature",
     check_cmd: str | None = None,
+    fail_signature: str | None = None,
 ) -> dict[str, str]:
     obj: dict[str, str] = {
         "criterion_id": cid,
@@ -72,6 +74,8 @@ def _crit(
     }
     if check_cmd is not None:
         obj["check_cmd"] = check_cmd
+    if fail_signature is not None:
+        obj["fail_signature"] = fail_signature
     return obj
 
 
@@ -300,7 +304,7 @@ class V2HardeningTests(unittest.TestCase):
         self.assertFalse(pr_to["baseline_reproduced"])
 
         fg = run_fix_fail_before_gate(
-            store, info, base["tree_sha"], base["tree_sha"], {"C1": "definitely_missing_bin_docket_xyz"}, timeout=5
+            store, info, base["tree_sha"], base["tree_sha"], {"C1": {"cmd": "definitely_missing_bin_docket_xyz", "timeout_s": 5}}
         )
         self.assertEqual(fg["overall"], "failed")
         self.assertEqual(fg["checks"][0]["status"], "infra_error")
@@ -320,7 +324,7 @@ class V2HardeningTests(unittest.TestCase):
             rid,
             "M1",
             summary="Spec",
-            criteria=[_crit("C1", "Works", kind="fix", check_cmd=f"{sys.executable} -c 'import os,sys; sys.exit(0 if os.path.exists(\"fixed.flag\") else 1)'")],
+            criteria=[_crit("C1", "Works", kind="fix", check_cmd=f"{sys.executable} -c 'import os,sys; sys.exit(0 if os.path.exists(\"fixed.flag\") else \"NOT_FIXED\")'", fail_signature="NOT_FIXED")],
             boundary_rows=_base_boundaries(),
             verify_cmds=[f"{sys.executable} -c 'import sys; sys.exit(0)'"],
         )
@@ -344,10 +348,10 @@ class V2HardeningTests(unittest.TestCase):
 
         (proj / "fixed.flag").write_text("fixed\n", encoding="utf-8")
         with self.assertRaises(ValidationError) as ctx_fix:
-            eng.submit_round("builder", rid, "M1", summary="Override", fix_check_cmds={"C1": "false"}, run_verify=True, capture_git=True)
+            eng.submit_round("builder", rid, "M1", summary="Override", fix_check_cmds={"C1": "false"}, run_verify=True, capture_git=True, empty_delta_note="unchanged legacy fixture")
         self.assertEqual(ctx_fix.exception.code, "FIX_CMD_OVERRIDE_FORBIDDEN")
 
-        eng.submit_round("builder", rid, "M1", summary="R1", run_verify=True, capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="R1", run_verify=True, capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng.get_round_evidence(rid, "M1", round_number=1)["evidence_sha256"]
 
         with self.assertRaises(ValidationError):
@@ -376,7 +380,7 @@ class V2HardeningTests(unittest.TestCase):
             rid,
             "M1",
             summary="Spec v2",
-            criteria=[_crit("C1", "Bug fix", kind="fix", check_cmd=f"{sys.executable} -c 'import os,sys; sys.exit(0 if os.path.exists(\"fixed.flag\") else 1)'")],
+            criteria=[_crit("C1", "Bug fix", kind="fix", check_cmd=f"{sys.executable} -c 'import os,sys; sys.exit(0 if os.path.exists(\"fixed.flag\") else \"NOT_FIXED\")'", fail_signature="NOT_FIXED")],
             boundary_rows=_base_boundaries(),
             reason="Amend",
             verify_cmds=[f"{sys.executable} -c 'import sys; sys.exit(0)'"],
@@ -385,7 +389,7 @@ class V2HardeningTests(unittest.TestCase):
         with self.assertRaises((ValidationError, ConflictError)):
             eng.answer_question("planner", rid, "Q1", choice="yes", user_instruction="Late")
 
-        eng.submit_round("builder", rid, "M1", summary="R2", run_verify=True, capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="R2", run_verify=True, capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha2 = eng.get_round_evidence(rid, "M1", round_number=2)["evidence_sha256"]
         with self.assertRaises(ValidationError):
             eng.decide_round(
@@ -398,7 +402,7 @@ class V2HardeningTests(unittest.TestCase):
                 evidence_sha256=sha2,
                 findings=[{
                     "code": "F2",
-                    "bucket": "in_scope_defect",
+                    "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                     "criterion_id": "C1",
                     "baseline_reproduced": "false",
                     "title": "Bug",
@@ -415,24 +419,25 @@ class V2HardeningTests(unittest.TestCase):
             evidence_sha256=sha2,
             findings=[{
                 "code": "F2",
-                "bucket": "in_scope_defect",
+                "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact",
                 "criterion_id": "C1",
                 "baseline_reproduced": True,
                 "title": "Bug",
                 "observation": "Fails on candidate",
             }],
         )
-        eng.submit_round("builder", rid, "M1", summary="R3", run_verify=True, capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="R3", run_verify=True, capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha3 = eng.get_round_evidence(rid, "M1", round_number=3)["evidence_sha256"]
         d_req = "req_decide_idemp_1"
-        d1 = eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="Good", probe_note="Checked", evidence_sha256=sha3, request_id=d_req)
-        d2 = eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="Good", probe_note="Checked", evidence_sha256=sha3, request_id=d_req)
+        keys_m1 = open_keys(eng, rid, "M1")
+        d1 = eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="Good", probe_note="Checked", evidence_sha256=sha3, request_id=d_req, resolved_keys=keys_m1)
+        d2 = eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="Good", probe_note="Checked", evidence_sha256=sha3, request_id=d_req, resolved_keys=keys_m1)
         self.assertEqual(d1["verdict"], "approve")
         self.assertEqual(d1, d2)
 
         fin_req = "req_finish_idemp_1"
-        fin1 = eng.finish_run("planner", rid, request_id=fin_req)
-        fin2 = eng.finish_run("planner", rid, request_id=fin_req)
+        fin1 = eng.finish_run("planner", rid, request_id=fin_req, integration_override=True, user_instruction="Legacy test: integration is not under test")
+        fin2 = eng.finish_run("planner", rid, request_id=fin_req, integration_override=True, user_instruction="Legacy test: integration is not under test")
         self.assertEqual(fin1, fin2)
         self.assertEqual(fin1["status"], "completed")
         self.assertTrue(fin1["cleanup"]["removed_work"])
@@ -490,8 +495,8 @@ class V2HardeningTests(unittest.TestCase):
         eng = DocketEngine(store)
         collab = CollabEngine(store)
 
-        r1 = eng.create_run("planner", title="R1", goal="G1")
-        r2 = eng.create_run("planner", title="R2", goal="G2")
+        r1 = eng.create_run("planner", title="R1", goal="G1", role_mode="3-role")
+        r2 = eng.create_run("planner", title="R2", goal="G2", role_mode="3-role")
         for rid in (r1["run_id"], r2["run_id"]):
             eng.add_milestone("planner", rid, code="M1", title="M1", builder_harness="codex")
             eng.add_milestone("planner", rid, code="M2", title="M2", builder_harness="codex")
@@ -900,7 +905,7 @@ class V2HardeningTests(unittest.TestCase):
         self.assertEqual(ev_am["target_role"], "planner")
 
         # 1. Inject capture_tree failure during M1 approval -> M1 approves; M2 stranded; exact decide replay self-heals M2!
-        eng.submit_round("builder", rid, "M1", summary="Sub1", capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="Sub1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng.get_round_evidence(rid, "M1", round_number=1)["evidence_sha256"]
         dec_req = "req_heal_m1"
         from docket_cli import engine as engine_mod
@@ -921,32 +926,32 @@ class V2HardeningTests(unittest.TestCase):
         with store.write_tx() as conn:
             conn.execute("UPDATE milestones SET baseline_tree = NULL WHERE run_id = ? AND code = 'M3'", (rid,))
         with self.assertRaises(ConflictError) as ctx_bm:
-            eng.submit_round("builder", rid, "M3", summary="Premature", capture_git=True)
+            eng.submit_round("builder", rid, "M3", summary="Premature", capture_git=True, empty_delta_note="unchanged legacy fixture")
         self.assertEqual(ctx_bm.exception.code, "BASELINE_MISSING")
         eng.refresh_ready_dependent_baselines_for_active_runs()
         (proj / "newfile.txt").write_text("hi\n", encoding="utf-8")
-        sub_m3 = eng.submit_round("builder", rid, "M3", summary="Self-healed", capture_git=True)
+        sub_m3 = eng.submit_round("builder", rid, "M3", summary="Self-healed", capture_git=True, empty_delta_note="unchanged legacy fixture")
         self.assertTrue(sub_m3["round_id"])
 
         # 3. Holding question + reviewer handoff preserves Q and delivers submitted to replacement reviewer
         eng.decide_round("reviewer", rid, "M3", verdict="holding_for_user", summary="Hold", findings=[{"code": "F1", "bucket": "holding_question", "title": "Need ok", "observation": "Confirm"}])
         hoff = eng.handoff_milestone("planner", rid, "M3", role="reviewer", harness="codex", model="gpt-6.2-sol", reason="Quota")
         # Open hold question still answerable, and request_changes cleanly transitions to changes_requested!
-        ans_m3 = eng.answer_question("planner", rid, "Q1", choice="request_changes", user_instruction="Fix it")
+        ans_m3 = eng.answer_question("human", rid, "Q1", choice="request_changes", user_instruction="Fix it")
         self.assertEqual(ans_m3["milestone_status"], "changes_requested")
         (proj / "latin1.txt").write_bytes(b"caf\xe9\n")
-        eng.submit_round("builder", rid, "M3", summary="R2 with latin1", capture_git=True)
+        eng.submit_round("builder", rid, "M3", summary="R2 with latin1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         # Reassign M2 reviewer -> verify accept_as_is on round_cap_escalation works cleanly and marks defects waived!
-        eng.submit_round("builder", rid, "M2", summary="Sub2", capture_git=True)
+        eng.submit_round("builder", rid, "M2", summary="Sub2", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha2 = eng.get_round_evidence(rid, "M2", round_number=1)["evidence_sha256"]
         with store.write_tx() as conn:
             conn.execute("UPDATE milestones SET max_correction_rounds = 0 WHERE run_id = ? AND code = 'M2'", (rid,))
         dec_esc = eng.decide_round(
             "reviewer", rid, "M2", verdict="changes_requested", summary="Defect", probe_note="Checked", evidence_sha256=sha2,
-            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken"}],
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Broken"}],
         )
         self.assertEqual(dec_esc["milestone_status"], "escalated")
-        ans_waive = eng.answer_question("planner", rid, dec_esc["question_codes"][0], choice="accept_as_is", note="Waive for ship", user_instruction="Ship as-is")
+        ans_waive = eng.answer_question("human", rid, dec_esc["question_codes"][0], choice="accept_as_is", note="Waive for ship", user_instruction="Ship as-is")
         self.assertEqual(ans_waive["milestone_status"], "approved")
         with store.read_tx() as conn:
             f_st = conn.execute(
@@ -959,9 +964,10 @@ class V2HardeningTests(unittest.TestCase):
         self.assertIn("latin1.txt", diff_res["changed_paths"])
         sha3 = eng.get_round_evidence(rid, "M3")["evidence_sha256"]
         p_req = "req_probe_replay_1"
+        m3_rev = next(m for m in eng.get_snapshot(run_id=rid)["runs"][0]["milestones"] if m["code"] == "M3")["revision"]
         pr_f = [{"code": "FQ", "bucket": "queued_note", "title": "Note", "observation": "Check", "probe_cmd": "true"}]
-        d_p1 = eng.decide_round("reviewer", rid, "M3", verdict="approve", summary="OK", probe_note="Ran probe", findings=pr_f, evidence_sha256=sha3, request_id=p_req)
-        d_p2 = eng.decide_round("reviewer", rid, "M3", verdict="approve", summary="OK", probe_note="Ran probe", findings=pr_f, evidence_sha256=sha3, request_id=p_req)
+        d_p1 = eng.decide_round("reviewer", rid, "M3", verdict="approve", summary="OK", probe_note="Ran probe", findings=pr_f, evidence_sha256=sha3, expected_revision=m3_rev, request_id=p_req)
+        d_p2 = eng.decide_round("reviewer", rid, "M3", verdict="approve", summary="OK", probe_note="Ran probe", findings=pr_f, evidence_sha256=sha3, expected_revision=m3_rev, request_id=p_req)
         self.assertEqual(d_p1, d_p2)
 
         # Repo-free dependent release
@@ -1157,7 +1163,7 @@ class V2HardeningTests(unittest.TestCase):
             (proj / "app.py").write_text("x = 2\n", encoding="utf-8")
             (proj / "secret.env").write_text("API_KEY=do_not_leak\n", encoding="utf-8")
             self.assertFalse(marker.exists())
-            eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
+            eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True, empty_delta_note="unchanged legacy fixture")
         self.assertFalse(marker.exists())
         diff_out = eng.get_round_diff(r["run_id"], "M1")
         self.assertIn("app.py", diff_out["changed_paths"])
@@ -1266,7 +1272,7 @@ class V2HardeningTests(unittest.TestCase):
         eng.draft_contract("planner", rid, "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.draft_contract("planner", rid, "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.freeze_contract("planner", rid, "M1", user_instruction="Go1")
-        eng.submit_round("builder", rid, "M1", summary="M1 done", capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="M1 done", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng.get_round_evidence(rid, "M1")["evidence_sha256"]
         eng.decide_round("reviewer", rid, "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
 
@@ -1287,7 +1293,7 @@ class V2HardeningTests(unittest.TestCase):
         frz_heal = eng.freeze_contract("planner", rid, "M2", user_instruction="Go2", request_id=eng_m2_race_req)
         self.assertTrue(frz_heal["baseline_tree"])
         (proj / "feat_m2.py").write_text("print('m2')\n", encoding="utf-8")
-        eng.submit_round("builder", rid, "M2", summary="M2 r1", expected_revision=frz_heal["revision"], capture_git=True)
+        eng.submit_round("builder", rid, "M2", summary="M2 r1", expected_revision=frz_heal["revision"], capture_git=True, empty_delta_note="unchanged legacy fixture")
         d_m2 = eng.get_round_diff(rid, "M2", round_number=1)
         self.assertIn("feat_m2.py", d_m2["changed_paths"])
 
@@ -1305,29 +1311,29 @@ class V2HardeningTests(unittest.TestCase):
             ],
         )
         q1_c, q2_c = dec_hold["question_codes"]
-        eng.answer_question("planner", rid, q1_c, choice="request_changes", user_instruction="Fix 1")
-        ans_batched = eng.answer_question("planner", rid, q2_c, choice="approve", user_instruction="Approve 2")
+        eng.answer_question("human", rid, q1_c, choice="request_changes", user_instruction="Fix 1")
+        ans_batched = eng.answer_question("human", rid, q2_c, choice="approve", user_instruction="Approve 2")
         self.assertEqual(ans_batched["milestone_status"], "changes_requested")
         self.assertEqual(ans_batched["correction_rounds"], 1)
 
         # 4. Dispute retire_limitation obeys project direct-ui authority, and accept_as_is records waived + waived_passes.
         lim = eng.add_limitation("human", statement="Known quirk", paths=["feat_m2.py"], rationale="Later", user_instruction="Allow")
-        eng.submit_round("builder", rid, "M2", summary="M2 r2", capture_git=True)
+        eng.submit_round("builder", rid, "M2", summary="M2 r2", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha_m2_2 = eng.get_round_evidence(rid, "M2", round_number=2)["evidence_sha256"]
         dec_disp = eng.decide_round(
             "reviewer", rid, "M2", verdict="changes_requested", summary="Bug", probe_note="Checked", evidence_sha256=sha_m2_2,
-            findings=[{"code": "D1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Fails"}],
+            findings=[{"code": "D1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Fails"}],
         )
         self.assertEqual(dec_disp["milestone_status"], "escalated")
         # Also test dispute authority enforcement on a separate question before accepting as-is
         eng.add_milestone("planner", rid, code="M3", title="M3", depends_on=["M1"])
         eng.draft_contract("planner", rid, "M3", summary="S3", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.freeze_contract("planner", rid, "M3", user_instruction="Go3")
-        eng.submit_round("builder", rid, "M3", summary="M3 r1", capture_git=True)
+        eng.submit_round("builder", rid, "M3", summary="M3 r1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha_m3_1 = eng.get_round_evidence(rid, "M3", round_number=1)["evidence_sha256"]
         eng.decide_round(
             "reviewer", rid, "M3", verdict="changes_requested", summary="Bug", probe_note="Checked", evidence_sha256=sha_m3_1,
-            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken", "paths": ["feat_m2.py"]}],
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Broken", "paths": ["feat_m2.py"]}],
         )
         # Re-open dispute on M3 finding via planner dispute against lim -> planner denied retire_limitation, human allowed!
         dsp = eng.dispute_finding("planner", rid, "M3", "F1", limitation_id=lim["limitation_id"], note="Lim covers")
@@ -1339,10 +1345,10 @@ class V2HardeningTests(unittest.TestCase):
         self.assertEqual(ans_ret["correction_rounds"], 1)
 
         # M2 accept_as_is -> waived status + verdict_by + waived_passes scorecard!
-        eng.answer_question("planner", rid, dec_disp["question_codes"][0], choice="accept_as_is", note="Ship ok", user_instruction="Waive")
+        eng.answer_question("human", rid, dec_disp["question_codes"][0], choice="accept_as_is", note="Ship ok", user_instruction="Waive")
         with st.read_tx() as conn:
             rnd_w = conn.execute("SELECT verdict_by, status FROM rounds WHERE milestone_id = ? AND round_number = 2", (f"{rid}:M2",)).fetchone()
-            self.assertEqual(rnd_w["verdict_by"], "planner")
+            self.assertEqual(rnd_w["verdict_by"], "human")
         sc = model_scorecards(state_dir=st_fb)
         # M2 has waived_passes=1 and corrected_passes=0
         self.assertEqual(sum(v["waived_passes"] for v in sc.values()), 1)
@@ -1410,7 +1416,7 @@ class V2HardeningTests(unittest.TestCase):
         eng = DocketEngine(store)
         st_dir = self.root / "st_r3_wake"
 
-        r = eng.create_run("planner", title="W", goal="W", role_mode="2-role")
+        r = eng.create_run("planner", title="W", goal="W", role_mode="3-role")
         rid = r["run_id"]
         eng.add_milestone("planner", rid, code="M1", title="M1")
         eng.add_milestone("planner", rid, code="M2", title="M2", depends_on=["M1"])
@@ -1589,7 +1595,7 @@ class V2HardeningTests(unittest.TestCase):
         eng_iso.draft_contract("planner", rg["run_id"], "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng_iso.freeze_contract("planner", rg["run_id"], "M1", user_instruction="Go1")
         eng_iso.freeze_contract("planner", rg["run_id"], "M2", user_instruction="Go2")
-        eng_iso.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True)
+        eng_iso.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng_iso.get_round_evidence(rg["run_id"], "M1")["evidence_sha256"]
         eng_iso.decide_round("reviewer", rg["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
         # Simulate missing baseline on ready M2 while unrelated spawn exists:
@@ -1685,7 +1691,7 @@ class V2HardeningTests(unittest.TestCase):
         eng.add_milestone("planner", r["run_id"], code="M1", title="M1")
         eng.draft_contract("planner", r["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
-        eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
+        eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True, empty_delta_note="unchanged legacy fixture")
         def_exp = eng.export_milestone_checkout(r["run_id"], "M1", which="baseline")
         def_path = Path(def_exp["checkout_path"])
         self.assertIsNotNone(st.get_managed_checkout(r["run_id"], def_path.name))
@@ -1753,7 +1759,7 @@ class V2HardeningTests(unittest.TestCase):
         eng.draft_contract("planner", rid, "M1", summary="S1", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.draft_contract("planner", rid, "M2", summary="S2", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.freeze_contract("planner", rid, "M1", user_instruction="Go1")
-        eng.submit_round("builder", rid, "M1", summary="Sub1", capture_git=True)
+        eng.submit_round("builder", rid, "M1", summary="Sub1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng.get_round_evidence(rid, "M1")["evidence_sha256"]
 
         from docket_cli import engine as engine_mod
@@ -1782,16 +1788,16 @@ class V2HardeningTests(unittest.TestCase):
         # 2. Same-round holding request_changes + dispute not_covered does NOT double-count cap!
         lim = eng.add_limitation("planner", statement="Q", paths=["src.py"], rationale="R", user_instruction="U")
         (proj / "src.py").write_text("v = 2\n", encoding="utf-8")
-        eng.submit_round("builder", rid, "M2", summary="M2 R1", capture_git=True)
+        eng.submit_round("builder", rid, "M2", summary="M2 R1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha_m2 = eng.get_round_evidence(rid, "M2")["evidence_sha256"]
         dec_h = eng.decide_round(
             "reviewer", rid, "M2", verdict="holding_for_user", summary="Hold + defect", evidence_sha256=sha_m2,
             findings=[
                 {"code": "H1", "bucket": "holding_question", "title": "Confirm", "observation": "Confirm"},
-                {"code": "D1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken", "paths": ["src.py"]},
+                {"code": "D1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Broken", "paths": ["src.py"]},
             ],
         )
-        ans_h = eng.answer_question("planner", rid, dec_h["question_codes"][0], choice="request_changes", user_instruction="Fix")
+        ans_h = eng.answer_question("human", rid, dec_h["question_codes"][0], choice="request_changes", user_instruction="Fix")
         self.assertEqual(ans_h["milestone_status"], "changes_requested")
         self.assertEqual(ans_h["correction_rounds"], 1)
         dsp_same = eng.dispute_finding("planner", rid, "M2", "D1", limitation_id=lim["limitation_id"], note="Lim?")
@@ -1811,13 +1817,14 @@ class V2HardeningTests(unittest.TestCase):
                 (rid, f"{rid}:M2", utc_now(), utc_now()),
             )
         (proj / "src.py").write_text("v = 3\n", encoding="utf-8")
-        eng.submit_round("builder", rid, "M2", summary="M2 R2", capture_git=True)
+        eng.submit_round("builder", rid, "M2", summary="M2 R2", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha_m2_r2 = eng.get_round_evidence(rid, "M2", round_number=2)["evidence_sha256"]
+        open_r1 = [f["key"] for f in eng.get_round_evidence(rid, "M2", round_number=1)["findings"] if f["bucket"] == "in_scope_defect"]
         dec_h2 = eng.decide_round(
-            "reviewer", rid, "M2", verdict="holding_for_user", summary="Re-hold", evidence_sha256=sha_m2_r2,
+            "reviewer", rid, "M2", verdict="holding_for_user", summary="Re-hold", evidence_sha256=sha_m2_r2, resolved_keys=open_r1,
             findings=[{"code": "H2", "bucket": "holding_question", "title": "OK now?", "observation": "OK?"}],
         )
-        ans_app = eng.answer_question("planner", rid, dec_h2["question_codes"][0], choice="approve", user_instruction="Ship")
+        ans_app = eng.answer_question("human", rid, dec_h2["question_codes"][0], choice="approve", user_instruction="Ship")
         self.assertEqual(ans_app["milestone_status"], "approved")
 
         # 3. Waiver accept_as_is does NOT double-count model_gap_defects in scorecard!
@@ -1825,14 +1832,14 @@ class V2HardeningTests(unittest.TestCase):
         eng.draft_contract("planner", rid, "M3", summary="S3", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng.freeze_contract("planner", rid, "M3", user_instruction="Go3")
         (proj / "m3.py").write_text("x=1\n", encoding="utf-8")
-        eng.submit_round("builder", rid, "M3", summary="M3 R1", capture_git=True)
+        eng.submit_round("builder", rid, "M3", summary="M3 R1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha_m3 = eng.get_round_evidence(rid, "M3")["evidence_sha256"]
         dec_m3 = eng.decide_round(
             "reviewer", rid, "M3", verdict="changes_requested", summary="Bug", probe_note="P", evidence_sha256=sha_m3,
-            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Broken"}],
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Broken"}],
         )
         before_defects = sum(v["model_gap_defects"] for v in model_scorecards(state_dir=st_fb).values())
-        eng.answer_question("planner", rid, dec_m3["question_codes"][0], choice="accept_as_is", note="Waive", user_instruction="Ship")
+        eng.answer_question("human", rid, dec_m3["question_codes"][0], choice="accept_as_is", note="Waive", user_instruction="Ship")
         after_defects = sum(v["model_gap_defects"] for v in model_scorecards(state_dir=st_fb).values())
         self.assertEqual(after_defects, before_defects)
 
@@ -1853,7 +1860,7 @@ class V2HardeningTests(unittest.TestCase):
         st_lt = DocketStore(proj_lt)
         st_lt.init_db()
         eng_lt = DocketEngine(st_lt)
-        rlt = eng_lt.create_run("planner", title="LT", goal="LT", planner_harness="codex")
+        rlt = eng_lt.create_run("planner", title="LT", goal="LT", planner_harness="codex", role_mode="3-role")
         eng_lt.add_milestone("planner", rlt["run_id"], code="M1", title="M1")
         eng_lt.draft_contract("planner", rlt["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
         eng_lt.freeze_contract("planner", rlt["run_id"], "M1", user_instruction="Go")
@@ -1965,7 +1972,7 @@ class V2HardeningTests(unittest.TestCase):
         eng.draft_contract("planner", r["run_id"], "M1", summary="S", criteria=[_crit()], boundary_rows=_base_boundaries())
         with mock.patch.dict(os.environ, {"HOME": str(home_ws)}):
             eng.freeze_contract("planner", r["run_id"], "M1", user_instruction="Go")
-            eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True)
+            eng.submit_round("builder", r["run_id"], "M1", summary="Sub", capture_git=True, empty_delta_note="unchanged legacy fixture")
 
         # Default export keeps repo file untouched; explicit export containing owner filename survives cancel_run!
         def_exp = Path(eng.export_milestone_checkout(r["run_id"], "M1", which="candidate")["checkout_path"])
@@ -2086,7 +2093,7 @@ class V2HardeningTests(unittest.TestCase):
         f_m2_req = "req_m2_frz_r5"
         f_m2 = eng.freeze_contract("planner", rg["run_id"], "M2", user_instruction="Go2", request_id=f_m2_req)
         self.assertFalse(f_m2["ready_to_build"])
-        eng.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True)
+        eng.submit_round("builder", rg["run_id"], "M1", summary="S1", capture_git=True, empty_delta_note="unchanged legacy fixture")
         sha1 = eng.get_round_evidence(rg["run_id"], "M1")["evidence_sha256"]
         eng.decide_round("reviewer", rg["run_id"], "M1", verdict="approve", summary="OK", probe_note="OK", evidence_sha256=sha1)
 
@@ -2291,9 +2298,9 @@ class V2HardeningTests(unittest.TestCase):
         # 6. grant_round + open dispute not_covered does NOT re-escalate on the same round!
         lim_r5 = engc.add_limitation("planner", statement="Known lim", paths=["a.py"], rationale="ok", user_instruction="L")
         engc.submit_round("builder", rc["run_id"], "M1", summary="R1")
-        engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Fix", probe_note="Tested", findings=[{"code": "D1", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug", "observation": "Fails"}])
+        engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Fix", probe_note="Tested", findings=[{"code": "D1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug", "observation": "Fails"}])
         engc.submit_round("builder", rc["run_id"], "M1", summary="R2")
-        esc_d = engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Still", probe_note="Tested", findings=[{"code": "D2", "bucket": "in_scope_defect", "criterion_id": "C1", "title": "Bug2", "observation": "fails", "paths": ["a.py"]}])
+        esc_d = engc.decide_round("reviewer", rc["run_id"], "M1", verdict="changes_requested", summary="Still", probe_note="Tested", findings=[{"code": "D2", "carries": "K1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "C1", "title": "Bug2", "observation": "fails", "paths": ["a.py"]}])
         self.assertEqual(esc_d["milestone_status"], "escalated")
         with stc.read_tx() as conn:
             q_esc = conn.execute("SELECT code FROM questions WHERE run_id = ? AND kind = 'round_cap_escalation' AND status = 'open'", (rc["run_id"],)).fetchone()["code"]
@@ -3082,7 +3089,8 @@ class V2HardeningTests(unittest.TestCase):
                 cur = step_r["cursor"]
             self.assertEqual(counts["split"], 1)
             self.assertEqual(counts["start"], 2)
-            self.assertEqual(len(prompts), 1)
+            # The 2-role builder task now also reaches the planner pane; the finish wake is delivered once.
+            self.assertEqual(len([p for p in prompts if "run.ready_to_finish" in p]), 1)
             with st.read_tx() as conn:
                 dlv = conn.execute("SELECT status, method FROM deliveries WHERE event_id = ?", (ev_fin,)).fetchone()
                 self.assertEqual((dlv["status"], dlv["method"]), ("sent", "herdr_fallback"))
@@ -3202,10 +3210,15 @@ class V2HardeningTests(unittest.TestCase):
         cond_s1 = Conductor(st, HerdrClient(proj, runner=slow_runner), state_dir=self.root / "st_s1", nudge_backoff_s=0.0, max_nudge_attempts=4)
         # First verify pre-send gate aborts cleanly if delivery attempt changed before prompt_agent!
         cond_s1.step(after_event_id=ev_ws, auto_launch=True)
-        self.assertEqual(slow_prompts, ["PRESERVED FULL PAYLOAD"])
+        self.assertEqual(len(slow_prompts), 1)
+        self.assertTrue(slow_prompts[0].startswith("PRESERVED FULL PAYLOAD"))
+        self.assertIn("ack-pickup --event", slow_prompts[0])
         with st.read_tx() as conn:
             dlv_s = conn.execute("SELECT payload_blob_sha256, status, attempt FROM deliveries WHERE delivery_id = 'dlv_slow'").fetchone()
-            self.assertEqual(dlv_s["payload_blob_sha256"], sha_saved)
+            # The stored text gains its receipt line, so the blob is the preserved payload plus the receipt.
+            resent = st.get_blob_text(dlv_s["payload_blob_sha256"])
+            self.assertTrue(resent.startswith("PRESERVED FULL PAYLOAD") and "ack-pickup --event" in resent)
+            self.assertNotEqual(dlv_s["payload_blob_sha256"], sha_saved)
             self.assertEqual((dlv_s["status"], dlv_s["attempt"]), ("sent", 2))
 
         # Now test pre-send gate: simulate attempt supersede right before prompt_agent -> 0 duplicate sends!
@@ -3690,7 +3703,7 @@ class V2HardeningTests(unittest.TestCase):
             run["run_id"],
             "M01",
             summary="Changed x=2",
-            capture_git=True,
+            capture_git=True, empty_delta_note="unchanged legacy fixture",
             run_verify=False,
         )
 
@@ -3769,7 +3782,7 @@ class V2HardeningTests(unittest.TestCase):
         self.assertEqual(loop_done["stop_reason"], "planner_turn")
         ev_types = {e["event_type"] for e in loop_done["planner_events"]}
         self.assertTrue("round.approved" in ev_types or "run.ready_to_finish" in ev_types)
-        eng.finish_run("planner", run["run_id"])
+        eng.finish_run("planner", run["run_id"], integration_override=True, user_instruction="Legacy test: integration is not under test")
         cond.step(after_event_id=loop_done["cursor"], auto_launch=False)
         with st.read_tx() as conn:
             rev_row = conn.execute("SELECT pane_id, status FROM sessions WHERE session_id = (SELECT session_id FROM sessions WHERE workflow_id = ? AND role = 'reviewer' LIMIT 1)", (run["run_id"],)).fetchone()
@@ -3794,7 +3807,7 @@ class V2HardeningTests(unittest.TestCase):
         eng2.draft_contract("planner", r2["run_id"], "M01", summary="S", criteria=[crit2], boundary_rows=_base_boundaries())
         eng2.freeze_contract("planner", r2["run_id"], "M01", user_instruction="Go")
         (proj2 / "app.py").write_text("x = 2\n", encoding="utf-8")
-        sub2 = eng2.submit_round("builder", r2["run_id"], "M01", summary="Try 1", capture_git=True, run_verify=False)
+        sub2 = eng2.submit_round("builder", r2["run_id"], "M01", summary="Try 1", capture_git=True, empty_delta_note="unchanged legacy fixture", run_verify=False)
         eng2.decide_round(
             "reviewer",
             r2["run_id"],
@@ -3802,7 +3815,7 @@ class V2HardeningTests(unittest.TestCase):
             verdict="changes_requested",
             probe_note="Need check",
             summary="Fix it",
-            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": crit2["criterion_id"], "title": "Fix", "observation": "Fix"}],
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": crit2["criterion_id"], "title": "Fix", "observation": "Fix"}],
             evidence_sha256=sub2["evidence_sha256"],
             expected_revision=sub2["revision"],
         )

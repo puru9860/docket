@@ -19,6 +19,7 @@ BIN_DOCKET = SKILL_DIR / "bin" / "docket"
 if str(SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(SKILL_DIR))
 
+from _gate_support import open_keys
 from docket_cli.cli import build_parser
 from docket_cli.common import normalize_herdr_name
 from docket_cli.conductor import Conductor
@@ -87,6 +88,8 @@ class SolReviewRegressionTests(unittest.TestCase):
                     "kind": "fix",
                     "description": "divide(1, 0) returns None cleanly",
                     "boundary_check": "python3 -c 'import app; assert app.divide(1, 0) is None'",
+                    "check_cmd": "python3 -c 'import app; assert app.divide(1, 0) is None'",
+                    "fail_signature": "ZeroDivisionError|AssertionError",
                 }
             ],
             boundary_rows=_clear_rows(),
@@ -101,7 +104,7 @@ class SolReviewRegressionTests(unittest.TestCase):
                 rid,
                 "M01",
                 summary="No fix applied",
-                capture_git=True,
+                capture_git=True, empty_delta_note="unchanged legacy fixture",
                 run_verify=True,
             )
         self.assertEqual(ctx_fail.exception.code, "FIX_GATE_FAILED")
@@ -143,15 +146,16 @@ class SolReviewRegressionTests(unittest.TestCase):
             verdict="changes_requested",
             summary="Need genuine fix evidence",
             probe_note="Missing fix_gate",
-            findings=[{"code": "F1", "bucket": "in_scope_defect", "criterion_id": "A1", "title": "Fix missing", "observation": "No fix gate"}],
+            findings=[{"code": "F1", "bucket": "in_scope_defect", "scenario": "fixture scenario", "impact": "fixture impact", "criterion_id": "A1", "title": "Fix missing", "observation": "No fix gate"}],
         )
 
         # 4. Genuine fix applied -> submit with capture_git=True, run_verify=True runs boundary_check automatically & approves cleanly
         (self.repo / "app.py").write_text("def divide(a, b):\n    return None if b == 0 else a / b\n", encoding="utf-8")
-        sub = self.engine.submit_round("planner", rid, "M01", summary="Fixed cleanly", capture_git=True, run_verify=True)
+        sub = self.engine.submit_round("planner", rid, "M01", summary="Fixed cleanly", capture_git=True, empty_delta_note="unchanged legacy fixture", run_verify=True)
         self.assertEqual(sub["milestone_status"], "submitted")
         dec = self.engine.decide_round(
-            "reviewer", rid, "M01", verdict="approve", summary="All green", probe_note="Verified", evidence_sha256=sub["evidence_sha256"]
+            "reviewer", rid, "M01", verdict="approve", summary="All green", probe_note="Verified", evidence_sha256=sub["evidence_sha256"],
+            resolved_keys=open_keys(self.engine, rid, "M01"),
         )
         self.assertEqual(dec["milestone_status"], "approved")
 
@@ -184,7 +188,7 @@ class SolReviewRegressionTests(unittest.TestCase):
                     rid,
                     "M01",
                     summary="Submit under v1 verify",
-                    capture_git=True,
+                    capture_git=True, empty_delta_note="unchanged legacy fixture",
                     run_verify=True,
                     # Deliberately omit expected_revision
                 )
@@ -256,7 +260,7 @@ class SolReviewRegressionTests(unittest.TestCase):
             def submit_b() -> None:
                 try:
                     res_b.append(
-                        self.engine.submit_round("planner", rid_b, "M01", summary="B done", capture_git=True, run_verify=True)
+                        self.engine.submit_round("planner", rid_b, "M01", summary="B done", capture_git=True, empty_delta_note="unchanged legacy fixture", run_verify=True)
                     )
                 except BaseException as exc:
                     errs_b.append(exc)
@@ -269,7 +273,9 @@ class SolReviewRegressionTests(unittest.TestCase):
             self.assertTrue(started.exists())
 
             if cleanup_mode == "finish":
-                self.engine.finish_run("planner", rid_a)
+                self.engine.finish_run(
+                    "planner", rid_a, integration_override=True, user_instruction="Legacy test: integration is not under test"
+                )
             else:
                 self.engine.cancel_run("planner", rid_a, user_instruction="Cancel A")
             self.assertFalse((self.store.data_root / "work" / rid_a).exists())
@@ -320,6 +326,8 @@ class SolReviewRegressionTests(unittest.TestCase):
             "--run-verify",
             "--summary",
             "Done cleanly",
+            "--empty-delta-note",
+            "unchanged legacy fixture",
             "--request-id",
             "req_submit_retry_1",
         ]
